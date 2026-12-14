@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Tập hợp các đường dẫn chuẩn của Antigravity CLI (`~/.gemini/antigravity-cli`).
 ///
@@ -26,6 +26,7 @@ pub struct AppPaths {
     pub no_project_dir: PathBuf,
 }
 
+#[allow(dead_code)]
 impl AppPaths {
     /// Khởi tạo toàn bộ đường dẫn từ thư mục `HOME` hiện tại.
     pub fn resolve() -> Option<Self> {
@@ -49,6 +50,30 @@ impl AppPaths {
             cli_dir,
             desktop_dir,
         }
+    }
+
+    /// Đường dẫn DB chi tiết `<cli_dir>/conversations/<id>.db`.
+    pub fn conversation_db(&self, id: &str) -> PathBuf {
+        self.conversations_dir.join(format!("{id}.db"))
+    }
+
+    /// Đường dẫn annotation `<cli_dir>/annotations/<id>.pbtxt`.
+    pub fn annotation_pbtxt(&self, id: &str) -> PathBuf {
+        self.annotations_dir.join(format!("{id}.pbtxt"))
+    }
+
+    /// Đường dẫn file trạng thái `<cli_dir>/antigravity_state.pbtxt`.
+    pub fn state_pbtxt(&self) -> PathBuf {
+        self.cli_dir.join("antigravity_state.pbtxt")
+    }
+
+    /// Đường dẫn thư mục logs `<app_data_dir>/brain/<id>/.system_generated/logs`.
+    pub fn transcript_logs_dir(&self, app_data_dir: &Path, id: &str) -> PathBuf {
+        app_data_dir
+            .join("brain")
+            .join(id)
+            .join(".system_generated")
+            .join("logs")
     }
 }
 
@@ -78,6 +103,22 @@ mod tests {
         assert_eq!(
             paths.no_project_dir,
             PathBuf::from("/tmp/fake-home/.gemini/antigravity-cli/no-project")
+        );
+        assert_eq!(
+            paths.conversation_db("abc"),
+            PathBuf::from("/tmp/fake-home/.gemini/antigravity-cli/conversations/abc.db")
+        );
+        assert_eq!(
+            paths.annotation_pbtxt("abc"),
+            PathBuf::from("/tmp/fake-home/.gemini/antigravity-cli/annotations/abc.pbtxt")
+        );
+        assert_eq!(
+            paths.state_pbtxt(),
+            PathBuf::from("/tmp/fake-home/.gemini/antigravity-cli/antigravity_state.pbtxt")
+        );
+        assert_eq!(
+            paths.transcript_logs_dir(&paths.desktop_dir, "abc"),
+            PathBuf::from("/tmp/fake-home/.gemini/antigravity/brain/abc/.system_generated/logs")
         );
     }
 }
