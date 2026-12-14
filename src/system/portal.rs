@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest, SaveFileRequest, SelectedFiles};
 use ashpd::desktop::ResponseError;
@@ -12,14 +13,25 @@ pub enum PortalOutcome<T> {
     Unavailable(String),
 }
 
-/// Chạy future D-Bus của `ashpd`/`zbus` trên một `tokio` `current_thread` runtime riêng.
-/// `ashpd 0.10` mặc định dùng Tokio reactor nên bắt buộc phải có context của Tokio 1.x.
+static PORTAL_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    let res = PORTAL_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("agy-portal-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+/// Chạy future D-Bus của `ashpd`/`zbus` trên một runtime Tokio bền vững duy nhất.
+/// `ashpd` cache `zbus::Connection` toàn cục trong `OnceLock`; giữ runtime sống suốt vòng đời app
+/// đảm bảo các tác vụ D-Bus nền không bị chết sau lần mở hộp thoại đầu tiên.
 fn run_portal_future<F: Future>(fut: F) -> Result<F::Output, String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(rt.block_on(fut))
+    Ok(portal_runtime()?.block_on(fut))
 }
 
 /// Mở rộng tiền tố `~` hoặc `~/...` thành đường dẫn tuyệt đối theo `HOME`.
@@ -232,15 +244,32 @@ mod tests {
     }
 
     #[test]
-    fn portal_runtime_provides_active_tokio_reactor() {
-        let res = std::thread::spawn(|| {
-            run_portal_future(async {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                42u8
+    fn portal_runtime_keeps_background_tasks_alive_across_calls() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            run_portal_future(async move {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    let _ = tx.send(42u8);
+                });
+                1u8
             })
         })
         .join()
         .unwrap();
-        assert_eq!(res, Ok(42));
+        assert_eq!(first, Ok(1));
+
+        let val = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(val, 42);
+
+        let second = std::thread::spawn(|| {
+            run_portal_future(async {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                99u8
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(second, Ok(99));
     }
 }
