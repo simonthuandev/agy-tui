@@ -1,6 +1,9 @@
+mod app;
 mod config;
 #[allow(dead_code)]
 mod data;
+mod keymap;
+mod ui;
 
 use std::env;
 
@@ -91,6 +94,11 @@ fn run_data_check(paths: &AppPaths) {
 }
 
 fn main() {
+    if env::args().any(|a| a == "--version" || a == "-V") {
+        println!("agy-tui {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let Some(paths) = AppPaths::resolve() else {
         eprintln!("Lỗi: Không đọc được biến môi trường HOME.");
         std::process::exit(1);
@@ -101,11 +109,8 @@ fn main() {
         return;
     }
 
-    println!(
-        "agy-tui v{} — Phase 1 data layer ready",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("CLI dir      : {}", paths.cli_dir.display());
-    println!("Summaries DB : {}", paths.summaries_db.display());
-    println!("Tip: chạy `agy-tui --check-data` để kiểm tra dữ liệu & quota thực tế.");
+    if let Err(err) = app::run_tui(paths) {
+        eprintln!("Lỗi chạy agy-tui: {err:#}");
+        std::process::exit(1);
+    }
 }

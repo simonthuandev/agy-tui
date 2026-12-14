@@ -1,0 +1,622 @@
+use std::collections::HashSet;
+use std::io;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, MouseButton, MouseEvent, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use crate::config::AppPaths;
+use crate::data::context::{ContextEngine, ContextSummary};
+use crate::data::conversations::{ConversationStore, ListScope, ProjectGroup};
+use crate::data::now_ms;
+use crate::data::quota::{fetch_agy_quota, QuotaData, QUOTA_REFRESH_INTERVAL_MS};
+use crate::keymap::{map_key_event, Action, Focus, InputEdit, KeyOutcome};
+use crate::ui::sidebar::{flatten_tree, SidebarRow};
+use crate::ui::text_input::TextInput;
+use crate::ui::{self, LayoutRects};
+
+const DEFAULT_SIDEBAR_WIDTH: u16 = 38;
+const POLL_INTERVAL: Duration = Duration::from_millis(750);
+const EVENT_TICK: Duration = Duration::from_millis(50);
+const STATUS_TTL: Duration = Duration::from_secs(4);
+
+pub struct App {
+    pub paths: AppPaths,
+    store: ConversationStore,
+    context_engine: ContextEngine,
+    pub groups: Vec<ProjectGroup>,
+    pub rows: Vec<SidebarRow>,
+    pub collapsed: HashSet<String>,
+    pub selected_idx: usize,
+    pub scroll_offset: usize,
+    pub active_conv_id: Option<String>,
+    pub scope: ListScope,
+    pub search_mode: bool,
+    pub search_input: TextInput,
+    pub focus: Focus,
+    pub sidebar_width: u16,
+    dragging_divider: bool,
+    pub context: ContextSummary,
+    pub quota_data: QuotaData,
+    last_available_quota: Option<QuotaData>,
+    pub quota_updated_at: i64,
+    pub quota_refreshing: bool,
+    quota_tx: mpsc::Sender<QuotaData>,
+    quota_rx: mpsc::Receiver<QuotaData>,
+    pub status_msg: Option<(String, Instant)>,
+    pub layout: LayoutRects,
+    pub should_quit: bool,
+    last_poll: Instant,
+    last_quota_fetch: Instant,
+}
+
+impl App {
+    pub fn new(paths: AppPaths, spawn_background_quota: bool) -> Self {
+        let (quota_tx, quota_rx) = mpsc::channel();
+        let store = ConversationStore::new(paths.clone());
+        let context_engine = ContextEngine::new(paths.clone());
+        let now = Instant::now();
+
+        let mut app = Self {
+            paths,
+            store,
+            context_engine,
+            groups: Vec::new(),
+            rows: Vec::new(),
+            collapsed: HashSet::new(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            active_conv_id: None,
+            scope: ListScope::Cli,
+            search_mode: false,
+            search_input: TextInput::new(),
+            focus: Focus::Sidebar,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            dragging_divider: false,
+            context: ContextSummary::default(),
+            quota_data: QuotaData::default(),
+            last_available_quota: None,
+            quota_updated_at: 0,
+            quota_refreshing: false,
+            quota_tx,
+            quota_rx,
+            status_msg: None,
+            layout: LayoutRects::default(),
+            should_quit: false,
+            last_poll: now,
+            last_quota_fetch: now,
+        };
+        app.refresh_data();
+        if spawn_background_quota {
+            app.trigger_quota_refresh();
+        }
+        app
+    }
+
+    pub fn effective_quota(&self) -> &QuotaData {
+        if self.quota_data.available {
+            &self.quota_data
+        } else if let Some(ref cached) = self.last_available_quota {
+            cached
+        } else {
+            &self.quota_data
+        }
+    }
+
+    pub fn flash_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn trigger_quota_refresh(&mut self) {
+        if self.quota_refreshing {
+            return;
+        }
+        self.quota_refreshing = true;
+        self.last_quota_fetch = Instant::now();
+        let tx = self.quota_tx.clone();
+        thread::spawn(move || {
+            let result = fetch_agy_quota(None, 15_000);
+            let _ = tx.send(result);
+        });
+    }
+
+    fn selected_row_key(&self) -> Option<String> {
+        match self.rows.get(self.selected_idx) {
+            Some(SidebarRow::Conversation { item, .. }) => Some(format!("conv:{}", item.id)),
+            Some(SidebarRow::Project { key, .. }) => Some(format!("proj:{key}")),
+            None => None,
+        }
+    }
+
+    pub fn refresh_data(&mut self) {
+        let prev_key = self.selected_row_key();
+        self.groups = self.store.list(self.scope, self.search_input.as_str());
+        self.rows = flatten_tree(&self.groups, &self.collapsed);
+
+        if let Some(target_key) = prev_key {
+            if let Some(new_idx) = self.rows.iter().position(|r| match r {
+                SidebarRow::Conversation { item, .. } => format!("conv:{}", item.id) == target_key,
+                SidebarRow::Project { key, .. } => format!("proj:{key}") == target_key,
+            }) {
+                self.selected_idx = new_idx;
+            }
+        }
+        if !self.rows.is_empty() {
+            self.selected_idx = self.selected_idx.min(self.rows.len() - 1);
+        } else {
+            self.selected_idx = 0;
+        }
+
+        self.refresh_context();
+    }
+
+    fn refresh_context(&mut self) {
+        let target_id = self.active_conv_id.as_deref().or_else(|| {
+            self.rows.get(self.selected_idx).and_then(|r| match r {
+                SidebarRow::Conversation { item, .. } => Some(item.id.as_str()),
+                SidebarRow::Project { .. } => None,
+            })
+        });
+
+        let Some(id) = target_id else {
+            self.context = self.context_engine.read(None, None);
+            return;
+        };
+
+        let is_desktop = self
+            .groups
+            .iter()
+            .flat_map(|g| g.conversations.iter())
+            .find(|c| c.id == id)
+            .is_some_and(|c| c.is_desktop);
+        let data_dir = if is_desktop {
+            &self.paths.desktop_dir
+        } else {
+            &self.paths.cli_dir
+        };
+        self.context = self.context_engine.read(Some(id), Some(data_dir));
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            self.selected_idx = 0;
+            return;
+        }
+        let max_idx = (self.rows.len() - 1) as isize;
+        let next = (self.selected_idx as isize + delta).clamp(0, max_idx) as usize;
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.refresh_context();
+        }
+    }
+
+    fn activate_selected(&mut self) {
+        let Some(row) = self.rows.get(self.selected_idx).cloned() else {
+            return;
+        };
+        match row {
+            SidebarRow::Project { key, collapsed, .. } => {
+                if collapsed {
+                    self.collapsed.remove(&key);
+                } else {
+                    self.collapsed.insert(key);
+                }
+                self.refresh_data();
+            }
+            SidebarRow::Conversation { item, .. } => {
+                if item.is_desktop {
+                    self.flash_status("Import [D] & live PTY will arrive in Phase 3");
+                } else {
+                    self.active_conv_id = Some(item.id);
+                    self.focus = Focus::Agent;
+                    self.refresh_context();
+                }
+            }
+        }
+    }
+
+    fn apply_search_edit(&mut self, edit: InputEdit) {
+        match edit {
+            InputEdit::Char(c) => self.search_input.insert_char(c),
+            InputEdit::Backspace => self.search_input.backspace(),
+            InputEdit::Delete => self.search_input.delete(),
+            InputEdit::Left => self.search_input.move_left(),
+            InputEdit::Right => self.search_input.move_right(),
+            InputEdit::Home => self.search_input.move_home(),
+            InputEdit::End => self.search_input.move_end(),
+            InputEdit::DeleteWordBack => self.search_input.delete_word_back(),
+            InputEdit::ClearToStart => self.search_input.clear_to_start(),
+        }
+        self.refresh_data();
+    }
+
+    pub fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::FocusSidebar => self.focus = Focus::Sidebar,
+            Action::FocusAgent => self.focus = Focus::Agent,
+            Action::ToggleCopyMode => {
+                self.flash_status("Vim Copy Mode (Alt+v / Alt+[) lands in Phase 5");
+            }
+            Action::PickFiles => {
+                self.flash_status("Portal File Picker (Alt+e) lands in Phase 6");
+            }
+            Action::PreviewClipboard => {
+                self.flash_status("Clipboard Image Preview (Alt+p) lands in Phase 6");
+            }
+            Action::ToggleScope => {
+                self.scope = match self.scope {
+                    ListScope::Cli => ListScope::All,
+                    ListScope::All => ListScope::Cli,
+                };
+                self.refresh_data();
+                let label = match self.scope {
+                    ListScope::All => "Showing [All] (CLI + Desktop)",
+                    ListScope::Cli => "Showing [CLI] only",
+                };
+                self.flash_status(label);
+            }
+            Action::RefreshAll => {
+                self.store.invalidate();
+                self.refresh_data();
+                self.trigger_quota_refresh();
+                self.flash_status("Refreshing conversations & quotas…");
+            }
+            Action::ShrinkSidebar => {
+                self.sidebar_width = self.sidebar_width.saturating_sub(2).max(22);
+            }
+            Action::GrowSidebar => {
+                self.sidebar_width = self.sidebar_width.saturating_add(2);
+            }
+            Action::SelectNext => self.move_selection(1),
+            Action::SelectPrev => self.move_selection(-1),
+            Action::SelectFirst => {
+                self.selected_idx = 0;
+                self.refresh_context();
+            }
+            Action::SelectLast => {
+                if !self.rows.is_empty() {
+                    self.selected_idx = self.rows.len() - 1;
+                    self.refresh_context();
+                }
+            }
+            Action::PageDown => {
+                let step = self.layout.tree_area.height.max(5) as isize;
+                self.move_selection(step);
+            }
+            Action::PageUp => {
+                let step = self.layout.tree_area.height.max(5) as isize;
+                self.move_selection(-step);
+            }
+            Action::ActivateSelected => self.activate_selected(),
+            Action::CollapseGroup => match self.rows.get(self.selected_idx).cloned() {
+                Some(SidebarRow::Project {
+                    key,
+                    collapsed: false,
+                    ..
+                }) => {
+                    self.collapsed.insert(key);
+                    self.refresh_data();
+                }
+                Some(SidebarRow::Conversation { project_key, .. }) => {
+                    if let Some(proj_idx) = self.rows.iter().position(
+                        |r| matches!(r, SidebarRow::Project { key, .. } if key == &project_key),
+                    ) {
+                        self.selected_idx = proj_idx;
+                        self.refresh_context();
+                    }
+                }
+                _ => {}
+            },
+            Action::ExpandGroup => {
+                if let Some(SidebarRow::Project {
+                    key,
+                    collapsed: true,
+                    ..
+                }) = self.rows.get(self.selected_idx).cloned()
+                {
+                    self.collapsed.remove(&key);
+                    self.refresh_data();
+                }
+            }
+            Action::StartSearch => {
+                self.search_mode = true;
+                self.focus = Focus::Sidebar;
+            }
+            Action::SearchConfirm => {
+                self.search_mode = false;
+            }
+            Action::SearchCancel => {
+                self.search_mode = false;
+                if !self.search_input.is_empty() {
+                    self.search_input.clear();
+                    self.refresh_data();
+                }
+            }
+            Action::SearchInput(edit) => self.apply_search_edit(edit),
+            Action::ClearFilterOrStatus => {
+                if !self.search_input.is_empty() {
+                    self.search_input.clear();
+                    self.refresh_data();
+                } else {
+                    self.status_msg = None;
+                }
+            }
+            Action::NewChat => self.flash_status("New Chat modal (a) lands in Phase 4"),
+            Action::RenameChat => self.flash_status("Rename modal (r) lands in Phase 4"),
+            Action::DeleteChat => self.flash_status("Delete modal (d) lands in Phase 4"),
+            Action::ExportMarkdown => self.flash_status("Export Markdown (e) lands in Phase 4"),
+            Action::Quit => self.should_quit = true,
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: String) {
+        if self.search_mode {
+            self.search_input.insert_str(&text);
+            self.refresh_data();
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, term_width: u16) {
+        let div_x = self.layout.divider_x;
+        let on_divider = mouse.column == div_x || mouse.column + 1 == div_x;
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if on_divider && div_x > 0 {
+                    self.dragging_divider = true;
+                    return;
+                }
+                let s = self.layout.sidebar_area;
+                let a = self.layout.agent_area;
+                if mouse.column >= s.x
+                    && mouse.column < s.x + s.width
+                    && mouse.row >= s.y
+                    && mouse.row < s.y + s.height
+                {
+                    self.focus = Focus::Sidebar;
+                    let t = self.layout.tree_area;
+                    if mouse.row >= t.y && mouse.row < t.y + t.height {
+                        let clicked = self.scroll_offset + (mouse.row - t.y) as usize;
+                        if clicked < self.rows.len() {
+                            let same = self.selected_idx == clicked;
+                            self.selected_idx = clicked;
+                            if same
+                                || matches!(
+                                    self.rows.get(clicked),
+                                    Some(SidebarRow::Project { .. })
+                                )
+                            {
+                                self.activate_selected();
+                            } else {
+                                self.refresh_context();
+                            }
+                        }
+                    }
+                } else if mouse.column >= a.x && mouse.column < a.x + a.width {
+                    self.focus = Focus::Agent;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging_divider => {
+                let max_w = (term_width / 2).max(24).min(term_width.saturating_sub(12));
+                self.sidebar_width = mouse.column.clamp(22, max_w);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_divider = false;
+            }
+            MouseEventKind::ScrollDown => {
+                let s = self.layout.sidebar_area;
+                if mouse.column >= s.x && mouse.column < s.x + s.width {
+                    self.move_selection(1);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                let s = self.layout.sidebar_area;
+                if mouse.column >= s.x && mouse.column < s.x + s.width {
+                    self.move_selection(-1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self) {
+        while let Ok(q) = self.quota_rx.try_recv() {
+            self.quota_refreshing = false;
+            if q.available {
+                self.last_available_quota = Some(q.clone());
+                self.quota_updated_at = now_ms();
+            }
+            self.quota_data = q;
+        }
+
+        if let Some((_, at)) = &self.status_msg {
+            if at.elapsed() >= STATUS_TTL {
+                self.status_msg = None;
+            }
+        }
+
+        if self.last_poll.elapsed() >= POLL_INTERVAL {
+            self.last_poll = Instant::now();
+            self.refresh_data();
+        }
+
+        if !self.quota_refreshing
+            && self.last_quota_fetch.elapsed()
+                >= Duration::from_millis(QUOTA_REFRESH_INTERVAL_MS as u64)
+        {
+            self.trigger_quota_refresh();
+        }
+    }
+}
+
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(
+                stdout,
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
+            let _ = execute!(stdout, crossterm::cursor::Show);
+        }
+    }
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(
+            stdout,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        prev(info);
+    }));
+}
+
+pub fn run_tui(paths: AppPaths) -> Result<()> {
+    install_panic_hook();
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut app = App::new(paths, true);
+
+    while !app.should_quit {
+        app.tick();
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+
+        if event::poll(EVENT_TICK)? {
+            match event::read()? {
+                Event::Key(key_event) => {
+                    match map_key_event(
+                        key_event,
+                        app.focus,
+                        app.search_mode,
+                        app.active_conv_id.is_some(),
+                    ) {
+                        KeyOutcome::Action(action) => app.handle_action(action),
+                        KeyOutcome::ForwardToPty(_) | KeyOutcome::Ignore => {}
+                    }
+                }
+                Event::Mouse(mouse_event) => {
+                    let term_w = terminal.size().map(|s| s.width).unwrap_or(120);
+                    app.handle_mouse(mouse_event, term_w);
+                }
+                Event::Paste(text) => app.handle_paste(text),
+                Event::Resize(_, _) => {}
+                Event::FocusGained | Event::FocusLost => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_two_pane_layout_on_wide_and_compact_terminals() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        for (w, h) in [(120, 36), (80, 20)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let rendered = buffer_to_string(terminal.backend().buffer());
+
+            assert!(
+                rendered.contains("Antigravity"),
+                "missing header in {w}x{h}"
+            );
+            assert!(rendered.contains("Context"), "missing Context in {w}x{h}");
+            if w == 120 && h == 36 {
+                assert!(rendered.contains("Model Quotas"));
+                assert!(rendered.contains("Alt+v"));
+                assert!(rendered.contains("Ctrl+h/l"));
+                assert!(rendered.contains("Alt+e"));
+                assert!(rendered.contains("Alt+p"));
+            }
+        }
+    }
+
+    #[test]
+    fn actions_switch_focus_scope_and_search_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle_action(Action::FocusAgent);
+        assert_eq!(app.focus, Focus::Agent);
+        app.handle_action(Action::FocusSidebar);
+        assert_eq!(app.focus, Focus::Sidebar);
+
+        assert_eq!(app.scope, ListScope::Cli);
+        app.handle_action(Action::ToggleScope);
+        assert_eq!(app.scope, ListScope::All);
+
+        app.handle_action(Action::StartSearch);
+        assert!(app.search_mode);
+        app.handle_action(Action::SearchInput(InputEdit::Char('v')));
+        app.handle_action(Action::SearchInput(InputEdit::Char('n')));
+        assert_eq!(app.search_input.as_str(), "vn");
+        app.handle_action(Action::SearchCancel);
+        assert!(!app.search_mode);
+        assert_eq!(app.search_input.as_str(), "");
+    }
+}
