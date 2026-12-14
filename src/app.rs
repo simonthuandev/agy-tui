@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::env;
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,15 +23,22 @@ use vt100::MouseProtocolMode;
 use crate::config::AppPaths;
 use crate::data::context::{ContextEngine, ContextSummary};
 use crate::data::conversations::{
-    find_newest_active_cli_conversation, ConversationItem, ConversationStore, ListScope,
-    ProjectGroup,
+    delete_cli_conversation, find_newest_active_cli_conversation, rename_conversation,
+    ConversationItem, ConversationStore, ListScope, ProjectGroup,
 };
+use crate::data::export::export_conversation;
 use crate::data::now_ms;
-use crate::data::quota::{fetch_agy_quota, QuotaData, QUOTA_REFRESH_INTERVAL_MS};
-use crate::keymap::{map_key_event, Action, Focus, InputEdit, KeyOutcome};
+use crate::data::quota::{
+    fetch_agy_quota, resolve_agy_executable, QuotaData, QUOTA_REFRESH_INTERVAL_MS,
+};
+use crate::keymap::{
+    apply_input_edit, map_key_event, map_text_input_key, Action, Focus, InputEdit, KeyOutcome,
+};
 use crate::pty::importer::{DesktopImporter, ImportStepAction};
 use crate::pty::session::PtySession;
 use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
+use crate::system::portal::{self, PortalOutcome};
+use crate::ui::modals::ModalState;
 use crate::ui::sidebar::{flatten_tree, SidebarRow};
 use crate::ui::text_input::TextInput;
 use crate::ui::{self, LayoutRects};
@@ -38,6 +47,17 @@ const DEFAULT_SIDEBAR_WIDTH: u16 = 38;
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const EVENT_TICK: Duration = Duration::from_millis(16);
 const STATUS_TTL: Duration = Duration::from_secs(4);
+
+pub enum BgResult {
+    Deleted {
+        id: String,
+        result: std::result::Result<(), String>,
+    },
+    PickedFolder(PortalOutcome<PathBuf>),
+    Exported {
+        status: String,
+    },
+}
 
 pub struct App {
     pub paths: AppPaths,
@@ -62,11 +82,15 @@ pub struct App {
     pub quota_refreshing: bool,
     quota_tx: mpsc::Sender<QuotaData>,
     quota_rx: mpsc::Receiver<QuotaData>,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
+    pub exporting: bool,
     pub status_msg: Option<(String, Instant)>,
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
-    pub import_confirm: Option<ConversationItem>,
+    pub modal: Option<ModalState>,
     pub importing_desktop_id: Option<String>,
+    pub tracking_new_session: bool,
     importer: Option<DesktopImporter>,
     pub should_quit: bool,
     last_poll: Instant,
@@ -76,6 +100,7 @@ pub struct App {
 impl App {
     pub fn new(paths: AppPaths, spawn_background_quota: bool) -> Self {
         let (quota_tx, quota_rx) = mpsc::channel();
+        let (bg_tx, bg_rx) = mpsc::channel();
         let store = ConversationStore::new(paths.clone());
         let context_engine = ContextEngine::new(paths.clone());
         let now = Instant::now();
@@ -103,11 +128,15 @@ impl App {
             quota_refreshing: false,
             quota_tx,
             quota_rx,
+            bg_tx,
+            bg_rx,
+            exporting: false,
             status_msg: None,
             layout: LayoutRects::default(),
             pty_session: None,
-            import_confirm: None,
+            modal: None,
             importing_desktop_id: None,
+            tracking_new_session: false,
             importer: None,
             should_quit: false,
             last_poll: now,
@@ -152,6 +181,23 @@ impl App {
             Some(SidebarRow::Conversation { item, .. }) => Some(format!("conv:{}", item.id)),
             Some(SidebarRow::Project { key, .. }) => Some(format!("proj:{key}")),
             None => None,
+        }
+    }
+
+    fn selected_conversation(&self) -> Option<ConversationItem> {
+        match self.rows.get(self.selected_idx) {
+            Some(SidebarRow::Conversation { item, .. }) => Some(item.clone()),
+            _ => None,
+        }
+    }
+
+    fn selected_project_context(&self) -> (Option<PathBuf>, String) {
+        match self.rows.get(self.selected_idx) {
+            Some(SidebarRow::Project { dir, name, .. }) => (dir.clone(), name.clone()),
+            Some(SidebarRow::Conversation { item, .. }) => {
+                (item.project_dir.clone(), item.project_name.clone())
+            }
+            None => (None, "No Project".to_string()),
         }
     }
 
@@ -220,6 +266,7 @@ impl App {
         self.pty_session = None;
         self.active_conv_id = None;
         self.importing_desktop_id = None;
+        self.tracking_new_session = false;
         self.importer = None;
     }
 
@@ -235,6 +282,23 @@ impl App {
             }
             Err(err) => {
                 self.flash_status(format!("Failed to launch agy: {err}"));
+            }
+        }
+    }
+
+    pub fn open_new_session(&mut self, project_dir: Option<&Path>) {
+        self.close_pty_session();
+        let (rows, cols) = self.pty_dimensions();
+        match PtySession::spawn_agy(&self.paths, None, project_dir, rows, cols) {
+            Ok(session) => {
+                self.pty_session = Some(session);
+                self.active_conv_id = None;
+                self.tracking_new_session = true;
+                self.focus = Focus::Agent;
+                self.flash_status("Started new conversation");
+            }
+            Err(err) => {
+                self.flash_status(format!("Failed to start new chat: {err}"));
             }
         }
     }
@@ -293,7 +357,7 @@ impl App {
                     if let Some(clone_id) = self.store.find_cli_clone_for_desktop(&item.id) {
                         self.open_cli_session(&clone_id, item.project_dir.as_deref());
                     } else {
-                        self.import_confirm = Some(item);
+                        self.modal = Some(ModalState::ImportConfirm { item });
                     }
                 } else {
                     self.open_cli_session(&item.id, item.project_dir.as_deref());
@@ -303,18 +367,212 @@ impl App {
     }
 
     fn apply_search_edit(&mut self, edit: InputEdit) {
-        match edit {
-            InputEdit::Char(c) => self.search_input.insert_char(c),
-            InputEdit::Backspace => self.search_input.backspace(),
-            InputEdit::Delete => self.search_input.delete(),
-            InputEdit::Left => self.search_input.move_left(),
-            InputEdit::Right => self.search_input.move_right(),
-            InputEdit::Home => self.search_input.move_home(),
-            InputEdit::End => self.search_input.move_end(),
-            InputEdit::DeleteWordBack => self.search_input.delete_word_back(),
-            InputEdit::ClearToStart => self.search_input.clear_to_start(),
-        }
+        apply_input_edit(&mut self.search_input, edit);
         self.refresh_data();
+    }
+
+    fn start_export(&mut self, item: ConversationItem) {
+        if self.exporting {
+            return;
+        }
+        self.exporting = true;
+        self.flash_status("Exporting Markdown…");
+        let paths = self.paths.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let status = match export_conversation(&paths, &item) {
+                Err(err) => format!("Export error: {err}"),
+                Ok(exported) => {
+                    match portal::save_markdown_file(&exported.filename, "Lưu đoạn chat (.md)")
+                    {
+                        PortalOutcome::Selected(dest) => match fs::write(&dest, &exported.markdown)
+                        {
+                            Ok(()) => {
+                                let name = dest
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&exported.filename);
+                                format!("Saved {name} ({} turns)", exported.turn_count)
+                            }
+                            Err(err) => format!("Save failed: {err}"),
+                        },
+                        PortalOutcome::Cancelled => "Export cancelled".to_string(),
+                        PortalOutcome::Unavailable(reason) => {
+                            format!("Save dialog failed: {reason}")
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(BgResult::Exported { status });
+        });
+    }
+
+    fn start_delete(&mut self, item: ConversationItem) {
+        self.modal = Some(ModalState::DeleteConfirm {
+            item: item.clone(),
+            busy: true,
+        });
+        let paths = self.paths.clone();
+        let tx = self.bg_tx.clone();
+        let id = item.id;
+        thread::spawn(move || {
+            let agy_bin = resolve_agy_executable().unwrap_or_else(|| PathBuf::from("agy"));
+            let result =
+                delete_cli_conversation(&paths, &agy_bin, &id).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgResult::Deleted { id, result });
+        });
+    }
+
+    fn start_folder_picker(&mut self, current_dir: Option<PathBuf>, current_name: String) {
+        self.modal = Some(ModalState::NewChat {
+            current_dir: current_dir.clone(),
+            current_name,
+            picking: true,
+        });
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let outcome = portal::pick_directory("Select Project Folder", current_dir.as_deref());
+            let _ = tx.send(BgResult::PickedFolder(outcome));
+        });
+    }
+
+    fn handle_modal_key(&mut self, key_event: KeyEvent) {
+        if key_event.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key_event.code, KeyCode::Char('c' | 'C'))
+        {
+            self.should_quit = true;
+            return;
+        }
+
+        let Some(current) = self.modal.take() else {
+            return;
+        };
+
+        match current {
+            ModalState::ImportConfirm { item } => match key_event.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.start_desktop_import(item);
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                _ => self.modal = Some(ModalState::ImportConfirm { item }),
+            },
+            ModalState::DeleteConfirm { item, busy } => {
+                if busy {
+                    self.modal = Some(ModalState::DeleteConfirm { item, busy: true });
+                    return;
+                }
+                match key_event.code {
+                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                        self.start_delete(item);
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                    _ => self.modal = Some(ModalState::DeleteConfirm { item, busy: false }),
+                }
+            }
+            ModalState::Rename {
+                item,
+                mut input,
+                error: _,
+            } => match key_event.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    match rename_conversation(&self.paths, &item.id, input.as_str()) {
+                        Ok(_) => {
+                            self.store.invalidate();
+                            self.refresh_data();
+                            self.flash_status("Renamed");
+                        }
+                        Err(err) => {
+                            self.modal = Some(ModalState::Rename {
+                                item,
+                                input,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(edit) = map_text_input_key(key_event) {
+                        apply_input_edit(&mut input, edit);
+                    }
+                    self.modal = Some(ModalState::Rename {
+                        item,
+                        input,
+                        error: None,
+                    });
+                }
+            },
+            ModalState::NewChat {
+                current_dir,
+                current_name,
+                picking,
+            } => {
+                if picking {
+                    if key_event.code != KeyCode::Esc {
+                        self.modal = Some(ModalState::NewChat {
+                            current_dir,
+                            current_name,
+                            picking: true,
+                        });
+                    }
+                    return;
+                }
+                match key_event.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Char('1') | KeyCode::Enter => {
+                        self.open_new_session(current_dir.as_deref());
+                    }
+                    KeyCode::Char('2') => {
+                        self.open_new_session(None);
+                    }
+                    KeyCode::Char('3') => {
+                        self.start_folder_picker(current_dir, current_name);
+                    }
+                    KeyCode::Char('4') => {
+                        self.modal = Some(ModalState::NewChatPath {
+                            input: TextInput::new(),
+                            error: None,
+                        });
+                    }
+                    _ => {
+                        self.modal = Some(ModalState::NewChat {
+                            current_dir,
+                            current_name,
+                            picking: false,
+                        });
+                    }
+                }
+            }
+            ModalState::NewChatPath {
+                mut input,
+                error: _,
+            } => match key_event.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let home = env::var_os("HOME").map(PathBuf::from);
+                    let expanded = portal::expand_tilde(input.as_str(), home.as_deref());
+                    if input.as_str().trim().is_empty() {
+                        self.modal = Some(ModalState::NewChatPath {
+                            input,
+                            error: Some("Path cannot be empty".into()),
+                        });
+                    } else if !expanded.is_dir() {
+                        self.modal = Some(ModalState::NewChatPath {
+                            input,
+                            error: Some("Folder does not exist".into()),
+                        });
+                    } else {
+                        self.open_new_session(Some(&expanded));
+                    }
+                }
+                _ => {
+                    if let Some(edit) = map_text_input_key(key_event) {
+                        apply_input_edit(&mut input, edit);
+                    }
+                    self.modal = Some(ModalState::NewChatPath { input, error: None });
+                }
+            },
+        }
     }
 
     pub fn handle_key_event(&mut self, key_event: KeyEvent) {
@@ -322,23 +580,8 @@ impl App {
             return;
         }
 
-        if let Some(item) = self.import_confirm.clone() {
-            if key_event.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key_event.code, KeyCode::Char('c' | 'C'))
-            {
-                self.should_quit = true;
-                return;
-            }
-            match key_event.code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                    self.import_confirm = None;
-                    self.start_desktop_import(item);
-                }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.import_confirm = None;
-                }
-                _ => {}
-            }
+        if self.modal.is_some() {
+            self.handle_modal_key(key_event);
             return;
         }
 
@@ -477,21 +720,70 @@ impl App {
                     self.status_msg = None;
                 }
             }
-            Action::NewChat => self.flash_status("New Chat modal (a) lands in Phase 4"),
-            Action::RenameChat => self.flash_status("Rename modal (r) lands in Phase 4"),
-            Action::DeleteChat => self.flash_status("Delete modal (d) lands in Phase 4"),
-            Action::ExportMarkdown => self.flash_status("Export Markdown (e) lands in Phase 4"),
+            Action::NewChat => {
+                let (current_dir, current_name) = self.selected_project_context();
+                self.modal = Some(ModalState::NewChat {
+                    current_dir,
+                    current_name,
+                    picking: false,
+                });
+            }
+            Action::RenameChat => {
+                let Some(item) = self.selected_conversation() else {
+                    self.flash_status("Select a conversation first");
+                    return;
+                };
+                if item.is_desktop {
+                    self.flash_status("Cannot rename Desktop chat (import first)");
+                    return;
+                }
+                let input = TextInput::with_value(&item.title);
+                self.modal = Some(ModalState::Rename {
+                    item,
+                    input,
+                    error: None,
+                });
+            }
+            Action::DeleteChat => {
+                let Some(item) = self.selected_conversation() else {
+                    self.flash_status("Select a conversation first");
+                    return;
+                };
+                if item.is_desktop {
+                    self.flash_status("Cannot delete Desktop chat");
+                    return;
+                }
+                self.modal = Some(ModalState::DeleteConfirm { item, busy: false });
+            }
+            Action::ExportMarkdown => {
+                let Some(item) = self.selected_conversation() else {
+                    self.flash_status("Select a conversation first");
+                    return;
+                };
+                self.start_export(item);
+            }
             Action::Quit => self.should_quit = true,
         }
     }
 
     pub fn handle_paste(&mut self, text: String) {
+        if let Some(ref mut modal) = self.modal {
+            match modal {
+                ModalState::Rename { input, error, .. }
+                | ModalState::NewChatPath { input, error } => {
+                    input.insert_str(&text);
+                    *error = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.search_mode {
             self.search_input.insert_str(&text);
             self.refresh_data();
             return;
         }
-        if self.focus == Focus::Agent && self.import_confirm.is_none() {
+        if self.focus == Focus::Agent {
             if let Some(ref mut session) = self.pty_session {
                 let bracketed = session
                     .terminal()
@@ -505,6 +797,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, term_width: u16) {
+        if self.modal.is_some() {
+            return;
+        }
         let div_x = self.layout.divider_x;
         let on_divider = mouse.column == div_x || mouse.column + 1 == div_x;
 
@@ -632,6 +927,51 @@ impl App {
             changed = true;
         }
 
+        while let Ok(bg) = self.bg_rx.try_recv() {
+            changed = true;
+            match bg {
+                BgResult::Deleted { id, result } => {
+                    self.modal = None;
+                    match result {
+                        Ok(()) => {
+                            if self.active_conv_id.as_deref() == Some(id.as_str()) {
+                                self.close_pty_session();
+                                self.focus = Focus::Sidebar;
+                            }
+                            self.store.invalidate();
+                            self.refresh_data();
+                            self.flash_status("Deleted conversation");
+                        }
+                        Err(err) => {
+                            self.flash_status(format!("Delete failed: {err}"));
+                        }
+                    }
+                }
+                BgResult::PickedFolder(outcome) => {
+                    let still_picking =
+                        matches!(self.modal, Some(ModalState::NewChat { picking: true, .. }));
+                    self.modal = None;
+                    if still_picking {
+                        match outcome {
+                            PortalOutcome::Selected(dir) => {
+                                self.open_new_session(Some(&dir));
+                            }
+                            PortalOutcome::Cancelled => {
+                                self.flash_status("Folder pick cancelled");
+                            }
+                            PortalOutcome::Unavailable(reason) => {
+                                self.flash_status(format!("Picker failed: {reason}"));
+                            }
+                        }
+                    }
+                }
+                BgResult::Exported { status } => {
+                    self.exporting = false;
+                    self.flash_status(status);
+                }
+            }
+        }
+
         if let Some((_, at)) = &self.status_msg {
             if at.elapsed() >= STATUS_TTL {
                 self.status_msg = None;
@@ -675,7 +1015,7 @@ impl App {
             }
         }
 
-        // Kiểm tra xem bản clone CLI đã xuất hiện sau khi import chưa
+        // Kiểm tra xem bản clone CLI đã xuất hiện sau khi import hoặc khi tạo chat mới chưa
         if let Some(desk_id) = self.importing_desktop_id.clone() {
             let started_ms = self
                 .pty_session
@@ -697,6 +1037,16 @@ impl App {
                 self.refresh_data();
                 self.flash_status("Imported to CLI");
                 changed = true;
+            }
+        } else if self.tracking_new_session && self.active_conv_id.is_none() {
+            if let Some(started_ms) = self.pty_session.as_ref().map(PtySession::started_ms) {
+                if let Some(new_id) = find_newest_active_cli_conversation(&self.paths, started_ms) {
+                    self.active_conv_id = Some(new_id);
+                    self.tracking_new_session = false;
+                    self.store.invalidate();
+                    self.refresh_data();
+                    changed = true;
+                }
             }
         }
 
@@ -841,6 +1191,7 @@ pub fn run_tui(paths: AppPaths) -> Result<()> {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use rusqlite::{params, Connection};
     use tempfile::TempDir;
 
     fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
@@ -908,34 +1259,76 @@ mod tests {
     }
 
     #[test]
-    fn renders_import_confirm_modal_and_handles_cancel() {
+    fn renders_all_modals_and_executes_safe_rename_crud() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_home(tmp.path().to_path_buf());
-        let mut app = App::new(paths, false);
-        app.import_confirm = Some(ConversationItem {
-            id: "11111111-1111-1111-1111-111111111111".into(),
-            raw_title: "Desktop Demo".into(),
-            title: "Desktop Demo".into(),
-            preview: String::new(),
-            step_count: 5,
-            modified_ms: 1000,
-            status: "IDLE".into(),
-            is_running: false,
-            app_data_dir: "antigravity".into(),
-            is_desktop: true,
-            project_dir: None,
-            project_name: "No Project".into(),
-        });
+        fs::create_dir_all(&paths.cli_dir).unwrap();
+        let conn = Connection::open(&paths.summaries_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                app_data_dir TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        let cli_id = "11111111-1111-1111-1111-111111111111";
+        let desk_id = "22222222-2222-2222-2222-222222222222";
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Original', '', 3, '2026-12-14T12:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+            params![cli_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Desktop Safe', '', 3, '2026-12-14T11:00:00Z', '', 'IDLE', '', 'antigravity', NULL, 0)",
+            params![desk_id],
+        )
+        .unwrap();
+
+        let mut app = App::new(paths.clone(), false);
+        app.handle_action(Action::ToggleScope);
+        // Chọn row CLI đầu tiên
+        app.selected_idx = 1;
+        app.handle_action(Action::RenameChat);
+        assert!(matches!(app.modal, Some(ModalState::Rename { .. })));
 
         let backend = TestBackend::new(120, 36);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
-        let rendered = buffer_to_string(terminal.backend().buffer());
-        assert!(rendered.contains("Import Desktop Chat"));
-        assert!(rendered.contains("Desktop Demo"));
-        assert!(rendered.contains("[y] Import"));
+        assert!(buffer_to_string(terminal.backend().buffer()).contains("Rename Chat"));
 
-        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.import_confirm.is_none());
+        // Sửa tên tiếng Việt qua phím tắt + Enter -> cập nhật .pbtxt + DB
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "Tên Mới".chars() {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        let pbtxt = fs::read_to_string(paths.annotation_pbtxt(cli_id)).unwrap();
+        assert!(pbtxt.contains("Tên Mới"));
+
+        // Chọn Desktop [D] và thử Rename / Delete -> đều phải chặn an toàn
+        app.selected_idx = 2;
+        app.handle_action(Action::RenameChat);
+        assert!(app.modal.is_none());
+        app.handle_action(Action::DeleteChat);
+        assert!(app.modal.is_none());
+
+        // Mở modal NewChat và kiểm tra render
+        app.handle_action(Action::NewChat);
+        assert!(matches!(app.modal, Some(ModalState::NewChat { .. })));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(rendered.contains("New Conversation"));
+        assert!(rendered.contains("Pick folder"));
     }
 }

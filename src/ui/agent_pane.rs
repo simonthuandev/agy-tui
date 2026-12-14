@@ -142,7 +142,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
 
-        if app.focus == Focus::Agent && app.import_confirm.is_none() {
+        if app.focus == Focus::Agent && app.modal.is_none() {
             if let Some((cur_r, cur_c)) = cursor_info {
                 let cx = inner.x + cur_c.min(inner.width.saturating_sub(1));
                 let cy = inner.y + cur_r.min(inner.height.saturating_sub(1));

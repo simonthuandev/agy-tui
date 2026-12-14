@@ -4,6 +4,7 @@ mod config;
 mod data;
 mod keymap;
 mod pty;
+mod system;
 mod ui;
 
 use std::env;

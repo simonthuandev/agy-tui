@@ -1,5 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::ui::text_input::TextInput;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
@@ -17,6 +19,21 @@ pub enum InputEdit {
     End,
     DeleteWordBack,
     ClearToStart,
+}
+
+/// Áp dụng thao tác chỉnh sửa lên `TextInput` dùng chung cho thanh tìm kiếm và các popup modal.
+pub fn apply_input_edit(input: &mut TextInput, edit: InputEdit) {
+    match edit {
+        InputEdit::Char(c) => input.insert_char(c),
+        InputEdit::Backspace => input.backspace(),
+        InputEdit::Delete => input.delete(),
+        InputEdit::Left => input.move_left(),
+        InputEdit::Right => input.move_right(),
+        InputEdit::Home => input.move_home(),
+        InputEdit::End => input.move_end(),
+        InputEdit::DeleteWordBack => input.delete_word_back(),
+        InputEdit::ClearToStart => input.clear_to_start(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +78,7 @@ pub enum KeyOutcome {
     Ignore,
 }
 
-fn map_text_input_key(event: KeyEvent) -> Option<InputEdit> {
+pub fn map_text_input_key(event: KeyEvent) -> Option<InputEdit> {
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
     let alt = event.modifiers.contains(KeyModifiers::ALT);
     match event.code {
