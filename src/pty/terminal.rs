@@ -1,8 +1,23 @@
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use std::num::NonZeroU16;
 
 pub const SCROLLBACK_LEN: usize = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyCell {
+    pub symbol: String,
+    pub style: Style,
+    pub is_wide_continuation: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyBuffer {
+    pub cols: u16,
+    pub viewport_rows: u16,
+    pub lines: Vec<Vec<CopyCell>>,
+}
 
 /// Lớp bọc bộ giả lập VT (`vt100::Parser`) kèm bộ nhớ cuộn 10.000 dòng.
 /// Mọi mã gọi bên ngoài chỉ tương tác qua struct này để dễ thay backend sau này nếu cần.
@@ -12,12 +27,16 @@ pub struct VtTerminal {
     cols: u16,
 }
 
+fn nz_u16(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v.max(1)).unwrap_or(NonZeroU16::MIN)
+}
+
 impl VtTerminal {
     pub fn new(rows: u16, cols: u16) -> Self {
         let safe_rows = rows.max(1);
         let safe_cols = cols.max(1);
         Self {
-            parser: vt100::Parser::new(safe_rows, safe_cols, SCROLLBACK_LEN),
+            parser: vt100::Parser::new(nz_u16(safe_rows), nz_u16(safe_cols), SCROLLBACK_LEN),
             rows: safe_rows,
             cols: safe_cols,
         }
@@ -33,7 +52,9 @@ impl VtTerminal {
         if safe_rows != self.rows || safe_cols != self.cols {
             self.rows = safe_rows;
             self.cols = safe_cols;
-            self.parser.set_size(safe_rows, safe_cols);
+            self.parser
+                .screen_mut()
+                .set_size(nz_u16(safe_rows), nz_u16(safe_cols));
         }
     }
 
@@ -76,17 +97,17 @@ impl VtTerminal {
 
     pub fn scroll_up(&mut self, lines: usize) {
         let next = self.scrollback().saturating_add(lines);
-        self.parser.set_scrollback(next);
+        self.parser.screen_mut().set_scrollback(next);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         let next = self.scrollback().saturating_sub(lines);
-        self.parser.set_scrollback(next);
+        self.parser.screen_mut().set_scrollback(next);
     }
 
     pub fn reset_scrollback(&mut self) {
         if self.scrollback() > 0 {
-            self.parser.set_scrollback(0);
+            self.parser.screen_mut().set_scrollback(0);
         }
     }
 
@@ -94,8 +115,8 @@ impl VtTerminal {
     pub fn render_to_buffer(&self, area: Rect, buf: &mut Buffer) {
         let screen = self.parser.screen();
         let (s_rows, s_cols) = screen.size();
-        let draw_rows = area.height.min(s_rows);
-        let draw_cols = area.width.min(s_cols);
+        let draw_rows = area.height.min(s_rows.get());
+        let draw_cols = area.width.min(s_cols.get());
 
         for r in 0..draw_rows {
             for c in 0..draw_cols {
@@ -106,19 +127,89 @@ impl VtTerminal {
                     continue;
                 };
 
-                let style = cell_style(cell);
-                if cell.is_wide_continuation() {
+                let extracted = extract_cell(cell);
+                if extracted.is_wide_continuation {
                     target.reset();
-                    target.set_skip(true);
-                    target.set_style(style);
+                    target.set_diff_option(CellDiffOption::Skip);
+                    target.set_style(extracted.style);
                     continue;
                 }
 
-                let sym = cell.contents();
-                target.set_symbol(if sym.is_empty() { " " } else { &sym });
-                target.set_style(style);
+                target.set_symbol(&extracted.symbol);
+                target.set_style(extracted.style);
             }
         }
+    }
+
+    /// Chụp nhanh toàn bộ các dòng trong bộ nhớ cuộn (scrollback + viewport hiện tại)
+    /// theo thứ tự từ trên xuống dưới để phục vụ Copy Mode mà không giữ Mutex của PTY.
+    pub fn snapshot_all_lines(&mut self) -> CopyBuffer {
+        let prev_sb = self.scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let max_sb = self.parser.screen().scrollback();
+
+        let rows = self.rows.max(1) as usize;
+        let cols = self.cols.max(1) as usize;
+        let total = max_sb + rows;
+        let mut lines = Vec::with_capacity(total);
+
+        let mut cursor_line = 0usize;
+        while cursor_line < total {
+            let desired_sb = (total - cursor_line).saturating_sub(rows).min(max_sb);
+            self.parser.screen_mut().set_scrollback(desired_sb);
+            let screen = self.parser.screen();
+            let actual_sb = screen.scrollback();
+            let top_global = max_sb.saturating_sub(actual_sb);
+            let start_r = cursor_line.saturating_sub(top_global);
+            if start_r >= rows {
+                break;
+            }
+
+            for r in start_r..rows {
+                if cursor_line >= total {
+                    break;
+                }
+                let mut row_cells = Vec::with_capacity(cols);
+                for c in 0..cols {
+                    if let Some(cell) = screen.cell(r as u16, c as u16) {
+                        row_cells.push(extract_cell(cell));
+                    } else {
+                        row_cells.push(CopyCell {
+                            symbol: " ".to_string(),
+                            style: Style::default(),
+                            is_wide_continuation: false,
+                        });
+                    }
+                }
+                lines.push(row_cells);
+                cursor_line += 1;
+            }
+        }
+
+        self.parser.screen_mut().set_scrollback(prev_sb);
+        CopyBuffer {
+            cols: cols as u16,
+            viewport_rows: rows as u16,
+            lines,
+        }
+    }
+}
+
+fn extract_cell(cell: &vt100::Cell) -> CopyCell {
+    let style = cell_style(cell);
+    let is_wide_continuation = cell.is_wide_continuation();
+    let sym = cell.contents();
+    let symbol = if is_wide_continuation {
+        String::new()
+    } else if sym.is_empty() {
+        " ".to_string()
+    } else {
+        sym.to_string()
+    };
+    CopyCell {
+        symbol,
+        style,
+        is_wide_continuation,
     }
 }
 
@@ -182,11 +273,45 @@ mod tests {
 
         vt.scroll_up(50);
         assert!(vt.scrollback() > 0);
+        term.draw(|f| {
+            let area = f.area();
+            vt.render_to_buffer(area, f.buffer_mut());
+        })
+        .unwrap();
         vt.scroll_down(3);
         vt.reset_scrollback();
         assert_eq!(vt.scrollback(), 0);
 
         vt.set_size(8, 40);
         assert_eq!(vt.size(), (8, 40));
+    }
+
+    #[test]
+    fn snapshots_entire_scrollback_in_exact_chronological_order() {
+        let mut vt = VtTerminal::new(5, 24);
+        for i in 0..25 {
+            vt.process(format!("ROW_{i:02}\r\n").as_bytes());
+        }
+        vt.scroll_up(3);
+
+        let snap = vt.snapshot_all_lines();
+        // Khôi phục đúng scrollback trước khi chụp
+        assert_eq!(vt.scrollback(), 3);
+
+        let text_lines: Vec<String> = snap
+            .lines
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.symbol.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let expected: Vec<String> = (0..25).map(|i| format!("ROW_{i:02}")).collect();
+        assert_eq!(text_lines, expected);
     }
 }

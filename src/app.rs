@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -37,7 +37,9 @@ use crate::keymap::{
 use crate::pty::importer::{DesktopImporter, ImportStepAction};
 use crate::pty::session::PtySession;
 use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
+use crate::system::clipboard;
 use crate::system::portal::{self, PortalOutcome};
+use crate::ui::copy_mode::{CopyModeState, CopyOutcome};
 use crate::ui::modals::ModalState;
 use crate::ui::sidebar::{flatten_tree, SidebarRow};
 use crate::ui::text_input::TextInput;
@@ -88,6 +90,8 @@ pub struct App {
     pub status_msg: Option<(String, Instant)>,
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
+    pub copy_mode: Option<CopyModeState>,
+    pending_osc52: Option<String>,
     pub modal: Option<ModalState>,
     pub importing_desktop_id: Option<String>,
     pub tracking_new_session: bool,
@@ -134,6 +138,8 @@ impl App {
             status_msg: None,
             layout: LayoutRects::default(),
             pty_session: None,
+            copy_mode: None,
+            pending_osc52: None,
             modal: None,
             importing_desktop_id: None,
             tracking_new_session: false,
@@ -264,6 +270,7 @@ impl App {
             session.shutdown();
         }
         self.pty_session = None;
+        self.copy_mode = None;
         self.active_conv_id = None;
         self.importing_desktop_id = None;
         self.tracking_new_session = false;
@@ -585,6 +592,34 @@ impl App {
             return;
         }
 
+        if self.focus == Focus::Agent && self.copy_mode.is_some() {
+            if let KeyOutcome::Action(act) =
+                map_key_event(key_event, self.focus, false, self.pty_session.is_some())
+            {
+                if matches!(act, Action::FocusSidebar | Action::ToggleCopyMode) {
+                    self.handle_action(act);
+                    return;
+                }
+            }
+            if let Some(ref mut cm) = self.copy_mode {
+                match cm.handle_key(key_event) {
+                    CopyOutcome::Stay => {}
+                    CopyOutcome::Exit => {
+                        self.copy_mode = None;
+                    }
+                    CopyOutcome::Yank { text, lines } => {
+                        let sys_ok = clipboard::copy_to_clipboard(&text);
+                        self.pending_osc52 = Some(clipboard::format_osc52(&text));
+                        self.copy_mode = None;
+                        let chars = text.chars().count();
+                        let suffix = if sys_ok { "" } else { " (OSC 52)" };
+                        self.flash_status(format!("Copied {chars} chars ({lines} lines){suffix}"));
+                    }
+                }
+            }
+            return;
+        }
+
         match map_key_event(
             key_event,
             self.focus,
@@ -614,7 +649,25 @@ impl App {
             Action::FocusSidebar => self.focus = Focus::Sidebar,
             Action::FocusAgent => self.focus = Focus::Agent,
             Action::ToggleCopyMode => {
-                self.flash_status("Vim Copy Mode (Alt+v / Alt+[) lands in Phase 5");
+                if self.copy_mode.is_some() {
+                    self.copy_mode = None;
+                    self.flash_status("Exited Copy Mode");
+                } else if let Some(ref session) = self.pty_session {
+                    let snapshot = session.terminal().lock().ok().map(|mut vt| {
+                        let sb = vt.scrollback();
+                        let (r, c) = vt.cursor_position();
+                        let buf = vt.snapshot_all_lines();
+                        (buf, r, c, sb)
+                    });
+                    if let Some((buf, r, c, sb)) = snapshot {
+                        self.copy_mode = Some(CopyModeState::enter(buf, r, c, sb));
+                        self.focus = Focus::Agent;
+                    } else {
+                        self.flash_status("Terminal buffer locked");
+                    }
+                } else {
+                    self.flash_status("Open a conversation first");
+                }
             }
             Action::PickFiles => {
                 self.flash_status("Portal File Picker (Alt+e) lands in Phase 6");
@@ -784,6 +837,10 @@ impl App {
             return;
         }
         if self.focus == Focus::Agent {
+            if let Some(ref mut cm) = self.copy_mode {
+                cm.handle_paste(&text);
+                return;
+            }
             if let Some(ref mut session) = self.pty_session {
                 let bracketed = session
                     .terminal()
@@ -882,6 +939,14 @@ impl App {
             || mouse.row < inner.y
             || mouse.row >= inner.y + inner.height
         {
+            return;
+        }
+        if let Some(ref mut cm) = self.copy_mode {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => cm.scroll_view(-3),
+                MouseEventKind::ScrollDown => cm.scroll_view(3),
+                _ => {}
+            }
             return;
         }
         let Some(ref mut session) = self.pty_session else {
@@ -1081,6 +1146,10 @@ impl App {
         changed
     }
 
+    pub fn take_pending_osc52(&mut self) -> Option<String> {
+        self.pending_osc52.take()
+    }
+
     pub fn shutdown(&mut self) {
         self.close_pty_session();
     }
@@ -1156,6 +1225,11 @@ pub fn run_tui(paths: AppPaths) -> Result<()> {
         if needs_redraw {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             needs_redraw = false;
+        }
+        if let Some(osc) = app.take_pending_osc52() {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(osc.as_bytes());
+            let _ = stdout.flush();
         }
 
         if event::poll(EVENT_TICK)? {
@@ -1333,5 +1407,49 @@ mod tests {
         let rendered = buffer_to_string(terminal.backend().buffer());
         assert!(rendered.contains("New Conversation"));
         assert!(rendered.contains("Pick folder"));
+    }
+
+    #[test]
+    fn renders_copy_mode_overlay_with_yellow_selection() {
+        use crate::pty::terminal::{CopyBuffer, CopyCell};
+        use ratatui::style::Style;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        let lines = (0..10)
+            .map(|i| {
+                let txt = format!("Scrollback line {i}");
+                (0..60)
+                    .map(|c| CopyCell {
+                        symbol: txt
+                            .chars()
+                            .nth(c)
+                            .map(|ch| ch.to_string())
+                            .unwrap_or_else(|| " ".into()),
+                        style: Style::default(),
+                        is_wide_continuation: false,
+                    })
+                    .collect()
+            })
+            .collect();
+        let copy_buf = CopyBuffer {
+            cols: 60,
+            viewport_rows: 10,
+            lines,
+        };
+        let mut cm = CopyModeState::enter(copy_buf, 2, 0, 0);
+        cm.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+        app.copy_mode = Some(cm);
+        app.focus = Focus::Agent;
+
+        let backend = TestBackend::new(110, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(rendered.contains("COPY MODE"));
+        assert!(rendered.contains("[0/"));
+        assert!(rendered.contains("Scrollback line 2"));
     }
 }

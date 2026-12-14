@@ -1,5 +1,5 @@
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
@@ -94,8 +94,54 @@ fn render_welcome(frame: &mut Frame, inner: Rect) {
     }
 }
 
-/// Vẽ khung bên phải: nếu có `PtySession` thì render màn hình `agy` live, ngược lại render Welcome.
+/// Vẽ khung bên phải: Copy Mode (nếu đang bật), PTY `agy` live, hoặc màn hình Welcome.
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.copy_mode.is_some() {
+        let preview_inner_h = area.height.saturating_sub(2);
+        let (off, max_off) = if let Some(ref mut cm) = app.copy_mode {
+            cm.sync_viewport(preview_inner_h);
+            cm.scroll_offset_from_bottom()
+        } else {
+            (0, 0)
+        };
+
+        let border_color = if app.focus == Focus::Agent {
+            Color::Yellow
+        } else {
+            BORDER_DIM
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .title_top(Line::from(Span::styled(
+                " COPY MODE · v/V/^v select · / search · y copy · q exit ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .title_top(
+                Line::from(Span::styled(
+                    format!(" [{off}/{max_off}] "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+
+        let inner = block.inner(area);
+        app.layout.agent_inner = inner;
+        frame.render_widget(block, area);
+
+        if inner.width >= 4 && inner.height >= 2 {
+            if let Some(ref mut cm) = app.copy_mode {
+                cm.render(frame, inner);
+            }
+        }
+        return;
+    }
+
     let border_color = if app.focus == Focus::Agent {
         GREEN
     } else {

@@ -1,4 +1,5 @@
 pub mod agent_pane;
+pub mod copy_mode;
 pub mod modals;
 pub mod sidebar;
 pub mod text_input;
