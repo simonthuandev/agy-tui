@@ -1,0 +1,10 @@
+# Build artifacts của Cargo (rất nặng, không commit)
+/target/
+
+# File tạm của editor / hệ thống
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Ghi chú: Với ứng dụng binary, Cargo.lock NÊN được commit để build tái lập 100%.
