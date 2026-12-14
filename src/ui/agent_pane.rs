@@ -7,7 +7,7 @@ use ratatui::Frame;
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::ui::text_input::{pad_text, truncate_text};
-use crate::ui::{ACCENT, BORDER_DIM, CYAN, GREEN, INK, MUTED};
+use crate::ui::{ACCENT, AMBER, BORDER_DIM, CYAN, GREEN, INK, MUTED};
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Open chat / Import [D] from Desktop"),
@@ -94,75 +94,61 @@ fn render_welcome(frame: &mut Frame, inner: Rect) {
     }
 }
 
-fn render_active_placeholder(frame: &mut Frame, inner: Rect, app: &App) {
-    let active_id = app.active_conv_id.as_deref().unwrap_or("");
-    let active_item = app
-        .groups
-        .iter()
-        .flat_map(|g| g.conversations.iter())
-        .find(|c| c.id == active_id);
-
-    let title_str = active_item.map(|c| c.title.as_str()).unwrap_or(active_id);
-    let project_str = active_item
-        .and_then(|c| c.project_dir.as_ref())
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| app.paths.no_project_dir.display().to_string());
-
-    let cols = inner.width as usize;
-    let block_h = 5u16.min(inner.height);
-    let top_pad = inner.height.saturating_sub(block_h) / 2;
-    let vchunks = Layout::vertical([
-        Constraint::Length(top_pad),
-        Constraint::Length(block_h),
-        Constraint::Min(0),
-    ])
-    .split(inner);
-
-    let p = Paragraph::new(vec![
-        Line::from(Span::styled(
-            truncate_text(title_str, cols),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            truncate_text(&format!("Workspace: {project_str}"), cols),
-            Style::default().fg(INK),
-        )),
-        Line::from(Span::styled(
-            truncate_text(&format!("Session ID: {active_id}"), cols),
-            Style::default().fg(MUTED),
-        )),
-        Line::default(),
-        Line::from(Span::styled(
-            truncate_text(
-                "Phase 3 will attach live `agy` PTY here · Press Ctrl+h to return to Sidebar",
-                cols,
-            ),
-            Style::default().fg(CYAN),
-        )),
-    ])
-    .alignment(Alignment::Center);
-    frame.render_widget(p, vchunks[1]);
-}
-
-/// Vẽ khung bên phải (màn hình Welcome hoặc PTY `agy` từ Phase 3 trở đi).
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+/// Vẽ khung bên phải: nếu có `PtySession` thì render màn hình `agy` live, ngược lại render Welcome.
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let border_color = if app.focus == Focus::Agent {
         GREEN
     } else {
         BORDER_DIM
     };
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color));
+
+    let scrollback_lines = app
+        .pty_session
+        .as_ref()
+        .and_then(|s| s.terminal().lock().ok().map(|vt| vt.scrollback()))
+        .unwrap_or(0);
+
+    if scrollback_lines > 0 {
+        block = block.title(Line::from(Span::styled(
+            format!(" Scrollback +{scrollback_lines} lines · type to snap back "),
+            Style::default().fg(AMBER),
+        )));
+    } else if app.importing_desktop_id.is_some() {
+        block = block.title(Line::from(Span::styled(
+            " Importing from Desktop… ",
+            Style::default().fg(CYAN),
+        )));
+    }
+
     let inner = block.inner(area);
+    app.layout.agent_inner = inner;
     frame.render_widget(block, area);
 
-    if inner.width < 10 || inner.height < 6 {
+    if inner.width < 4 || inner.height < 3 {
         return;
     }
 
-    if app.active_conv_id.is_some() {
-        render_active_placeholder(frame, inner, app);
+    if let Some(ref mut session) = app.pty_session {
+        session.resize(inner.height, inner.width);
+
+        let mut cursor_info = None;
+        if let Ok(vt) = session.terminal().lock() {
+            vt.render_to_buffer(inner, frame.buffer_mut());
+            if vt.scrollback() == 0 && !vt.hide_cursor() {
+                cursor_info = Some(vt.cursor_position());
+            }
+        }
+
+        if app.focus == Focus::Agent && app.import_confirm.is_none() {
+            if let Some((cur_r, cur_c)) = cursor_info {
+                let cx = inner.x + cur_c.min(inner.width.saturating_sub(1));
+                let cy = inner.y + cur_r.min(inner.height.saturating_sub(1));
+                frame.set_cursor_position((cx, cy));
+            }
+        }
     } else {
         render_welcome(frame, inner);
     }

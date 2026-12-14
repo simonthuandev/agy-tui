@@ -1,0 +1,250 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use anyhow::{Context, Result};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+
+use crate::config::AppPaths;
+use crate::data::now_ms;
+use crate::data::quota::resolve_agy_executable;
+use crate::pty::terminal::VtTerminal;
+
+/// Quản lý một phiên PTY nhúng chạy tiến trình con (`agy`) kèm luồng đọc nền đổ vào `VtTerminal`.
+pub struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    terminal: Arc<Mutex<VtTerminal>>,
+    exited: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    reader_thread: Option<JoinHandle<()>>,
+    cwd: PathBuf,
+    started_ms: i64,
+    size: (u16, u16),
+}
+
+impl PtySession {
+    pub fn spawn_command(
+        program: &Path,
+        args: &[&str],
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Self> {
+        let safe_rows = rows.max(1);
+        let safe_cols = cols.max(1);
+        let pty_system = native_pty_system();
+        let pair = pty_system.openpty(PtySize {
+            rows: safe_rows,
+            cols: safe_cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        cmd.cwd(cwd);
+        // Kế thừa toàn bộ biến môi trường hiện tại (PATH, WAYLAND_DISPLAY, DBUS, LANG...),
+        // chỉ chuẩn hóa TERM/COLORTERM và gỡ biến của terminal mẹ để `agy` xuất ANSI chuẩn.
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env_remove("KITTY_WINDOW_ID");
+        cmd.env_remove("KITTY_LISTEN_ON");
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("Failed to spawn {}", program.display()))?;
+        drop(pair.slave);
+
+        let writer = pair.master.take_writer()?;
+        let mut reader = pair.master.try_clone_reader()?;
+
+        let terminal = Arc::new(Mutex::new(VtTerminal::new(safe_rows, safe_cols)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(true));
+
+        let term_ref = Arc::clone(&terminal);
+        let exited_ref = Arc::clone(&exited);
+        let dirty_ref = Arc::clone(&dirty);
+
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut vt) = term_ref.lock() {
+                            vt.process(&buf[..n]);
+                        }
+                        dirty_ref.store(true, Ordering::Release);
+                    }
+                    Err(_) => break,
+                }
+            }
+            exited_ref.store(true, Ordering::Release);
+            dirty_ref.store(true, Ordering::Release);
+        });
+
+        Ok(Self {
+            master: pair.master,
+            writer,
+            child,
+            terminal,
+            exited,
+            dirty,
+            reader_thread: Some(reader_thread),
+            cwd: cwd.to_path_buf(),
+            started_ms: now_ms(),
+            size: (safe_rows, safe_cols),
+        })
+    }
+
+    pub fn spawn_agy(
+        paths: &AppPaths,
+        resume_id: Option<&str>,
+        project_dir: Option<&Path>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Self> {
+        let program = resolve_agy_executable().unwrap_or_else(|| PathBuf::from("agy"));
+        let target_cwd = match project_dir {
+            Some(dir) if dir.is_dir() => dir.to_path_buf(),
+            _ => {
+                let _ = fs::create_dir_all(&paths.no_project_dir);
+                if paths.no_project_dir.is_dir() {
+                    paths.no_project_dir.clone()
+                } else {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/"))
+                }
+            }
+        };
+
+        let args: Vec<&str> = match resume_id {
+            Some(id) if !id.is_empty() => vec!["-r", id],
+            _ => Vec::new(),
+        };
+
+        Self::spawn_command(&program, &args, &target_cwd, rows, cols)
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Ok(mut vt) = self.terminal.lock() {
+            vt.reset_scrollback();
+        }
+        self.writer.write_all(bytes)?;
+        self.writer.flush()?;
+        self.dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let safe_rows = rows.max(1);
+        let safe_cols = cols.max(1);
+        if self.size == (safe_rows, safe_cols) {
+            return;
+        }
+        self.size = (safe_rows, safe_cols);
+        let _ = self.master.resize(PtySize {
+            rows: safe_rows,
+            cols: safe_cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        if let Ok(mut vt) = self.terminal.lock() {
+            vt.set_size(safe_rows, safe_cols);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            let _ = self.child.try_wait();
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.exited.store(true, Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn terminal(&self) -> &Arc<Mutex<VtTerminal>> {
+        &self.terminal
+    }
+
+    pub fn screen_text(&self) -> String {
+        self.terminal
+            .lock()
+            .map(|vt| vt.screen_text())
+            .unwrap_or_default()
+    }
+
+    pub fn started_ms(&self) -> i64 {
+        self.started_ms
+    }
+
+    #[allow(dead_code)]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn shutdown(&mut self) {
+        if !self.has_exited() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        let _ = self.reader_thread.take();
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn spawns_real_pty_reads_utf8_and_cleans_up() {
+        let mut session = PtySession::spawn_command(
+            Path::new("/bin/sh"),
+            &["-c", "printf 'Xin chào tiếng Việt\\n'"],
+            Path::new("/tmp"),
+            10,
+            60,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_text = false;
+        while Instant::now() < deadline {
+            if session.screen_text().contains("Xin chào tiếng Việt") && session.has_exited() {
+                saw_text = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_text, "screen was: {}", session.screen_text());
+        session.shutdown();
+        assert!(session.has_exited());
+    }
+}

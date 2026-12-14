@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -14,7 +14,7 @@ use crate::data::quota::format_quota_snapshot;
 use crate::keymap::Focus;
 use crate::ui::text_input::{display_width, pad_text, truncate_text};
 use crate::ui::{
-    ACCENT, AMBER, BG_SEL, BLUE, BORDER_DIM, CYAN, GREEN, INK, MUTED, ORANGE, PURPLE, RED,
+    ACCENT, AMBER, BG_MODAL, BG_SEL, BLUE, BORDER_DIM, CYAN, GREEN, INK, MUTED, ORANGE, PURPLE, RED,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,4 +576,53 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let bottom_widget = Paragraph::new(bottom_lines);
     frame.render_widget(bottom_widget, chunks[2]);
+
+    if let Some(ref item) = app.import_confirm {
+        render_import_confirm_modal(frame, area, item);
+    }
+}
+
+fn render_import_confirm_modal(frame: &mut Frame, area: Rect, item: &ConversationItem) {
+    let w = area.width.saturating_sub(2).clamp(20, 44).min(area.width);
+    let h = 5u16.min(area.height);
+    if w < 16 || h < 4 {
+        return;
+    }
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let popup = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Import Desktop Chat ")
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_MODAL));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let inner_w = inner.width as usize;
+    let body = Paragraph::new(vec![
+        Line::from(Span::styled(
+            pad_text(&format!(" {}", item.title), inner_w),
+            Style::default()
+                .fg(INK)
+                .bg(BG_MODAL)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            pad_text(" Clones to CLI (Desktop safe)", inner_w),
+            Style::default().fg(MUTED).bg(BG_MODAL),
+        )),
+        Line::from(Span::styled(
+            pad_text(" [y] Import   [n] Cancel", inner_w),
+            Style::default().fg(CYAN).bg(BG_MODAL),
+        )),
+    ]);
+    frame.render_widget(body, inner);
 }

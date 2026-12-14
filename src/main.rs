@@ -3,6 +3,7 @@ mod config;
 #[allow(dead_code)]
 mod data;
 mod keymap;
+mod pty;
 mod ui;
 
 use std::env;

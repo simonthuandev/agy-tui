@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -15,20 +16,27 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use vt100::MouseProtocolMode;
 
 use crate::config::AppPaths;
 use crate::data::context::{ContextEngine, ContextSummary};
-use crate::data::conversations::{ConversationStore, ListScope, ProjectGroup};
+use crate::data::conversations::{
+    find_newest_active_cli_conversation, ConversationItem, ConversationStore, ListScope,
+    ProjectGroup,
+};
 use crate::data::now_ms;
 use crate::data::quota::{fetch_agy_quota, QuotaData, QUOTA_REFRESH_INTERVAL_MS};
 use crate::keymap::{map_key_event, Action, Focus, InputEdit, KeyOutcome};
+use crate::pty::importer::{DesktopImporter, ImportStepAction};
+use crate::pty::session::PtySession;
+use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
 use crate::ui::sidebar::{flatten_tree, SidebarRow};
 use crate::ui::text_input::TextInput;
 use crate::ui::{self, LayoutRects};
 
 const DEFAULT_SIDEBAR_WIDTH: u16 = 38;
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
-const EVENT_TICK: Duration = Duration::from_millis(50);
+const EVENT_TICK: Duration = Duration::from_millis(16);
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
 pub struct App {
@@ -56,6 +64,10 @@ pub struct App {
     quota_rx: mpsc::Receiver<QuotaData>,
     pub status_msg: Option<(String, Instant)>,
     pub layout: LayoutRects,
+    pub pty_session: Option<PtySession>,
+    pub import_confirm: Option<ConversationItem>,
+    pub importing_desktop_id: Option<String>,
+    importer: Option<DesktopImporter>,
     pub should_quit: bool,
     last_poll: Instant,
     last_quota_fetch: Instant,
@@ -93,6 +105,10 @@ impl App {
             quota_rx,
             status_msg: None,
             layout: LayoutRects::default(),
+            pty_session: None,
+            import_confirm: None,
+            importing_desktop_id: None,
+            importer: None,
             should_quit: false,
             last_poll: now,
             last_quota_fetch: now,
@@ -188,6 +204,64 @@ impl App {
         self.context = self.context_engine.read(Some(id), Some(data_dir));
     }
 
+    fn pty_dimensions(&self) -> (u16, u16) {
+        let inner = self.layout.agent_inner;
+        if inner.width >= 10 && inner.height >= 4 {
+            (inner.height, inner.width)
+        } else {
+            (30, 80)
+        }
+    }
+
+    pub fn close_pty_session(&mut self) {
+        if let Some(ref mut session) = self.pty_session {
+            session.shutdown();
+        }
+        self.pty_session = None;
+        self.active_conv_id = None;
+        self.importing_desktop_id = None;
+        self.importer = None;
+    }
+
+    pub fn open_cli_session(&mut self, conv_id: &str, project_dir: Option<&Path>) {
+        self.close_pty_session();
+        let (rows, cols) = self.pty_dimensions();
+        match PtySession::spawn_agy(&self.paths, Some(conv_id), project_dir, rows, cols) {
+            Ok(session) => {
+                self.pty_session = Some(session);
+                self.active_conv_id = Some(conv_id.to_string());
+                self.focus = Focus::Agent;
+                self.refresh_context();
+            }
+            Err(err) => {
+                self.flash_status(format!("Failed to launch agy: {err}"));
+            }
+        }
+    }
+
+    pub fn start_desktop_import(&mut self, item: ConversationItem) {
+        self.close_pty_session();
+        let (rows, cols) = self.pty_dimensions();
+        match PtySession::spawn_agy(&self.paths, None, item.project_dir.as_deref(), rows, cols) {
+            Ok(session) => {
+                let query_title = if item.raw_title.is_empty() {
+                    item.title.as_str()
+                } else {
+                    item.raw_title.as_str()
+                };
+                self.importer = Some(DesktopImporter::new(&item.id, query_title));
+                self.importing_desktop_id = Some(item.id);
+                self.pty_session = Some(session);
+                self.active_conv_id = None;
+                self.focus = Focus::Agent;
+                self.flash_status("Importing from Desktop…");
+            }
+            Err(err) => {
+                self.flash_status(format!("Failed to start import: {err}"));
+            }
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
             self.selected_idx = 0;
@@ -216,11 +290,13 @@ impl App {
             }
             SidebarRow::Conversation { item, .. } => {
                 if item.is_desktop {
-                    self.flash_status("Import [D] & live PTY will arrive in Phase 3");
+                    if let Some(clone_id) = self.store.find_cli_clone_for_desktop(&item.id) {
+                        self.open_cli_session(&clone_id, item.project_dir.as_deref());
+                    } else {
+                        self.import_confirm = Some(item);
+                    }
                 } else {
-                    self.active_conv_id = Some(item.id);
-                    self.focus = Focus::Agent;
-                    self.refresh_context();
+                    self.open_cli_session(&item.id, item.project_dir.as_deref());
                 }
             }
         }
@@ -239,6 +315,55 @@ impl App {
             InputEdit::ClearToStart => self.search_input.clear_to_start(),
         }
         self.refresh_data();
+    }
+
+    pub fn handle_key_event(&mut self, key_event: KeyEvent) {
+        if key_event.kind == KeyEventKind::Release {
+            return;
+        }
+
+        if let Some(item) = self.import_confirm.clone() {
+            if key_event.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key_event.code, KeyCode::Char('c' | 'C'))
+            {
+                self.should_quit = true;
+                return;
+            }
+            match key_event.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.import_confirm = None;
+                    self.start_desktop_import(item);
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.import_confirm = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match map_key_event(
+            key_event,
+            self.focus,
+            self.search_mode,
+            self.pty_session.is_some(),
+        ) {
+            KeyOutcome::Action(action) => self.handle_action(action),
+            KeyOutcome::ForwardToPty(ev) => {
+                if let Some(ref mut session) = self.pty_session {
+                    let app_cursor = session
+                        .terminal()
+                        .lock()
+                        .map(|vt| vt.application_cursor())
+                        .unwrap_or(false);
+                    let bytes = encode_key_event(ev, app_cursor);
+                    if !bytes.is_empty() {
+                        let _ = session.write_bytes(&bytes);
+                    }
+                }
+            }
+            KeyOutcome::Ignore => {}
+        }
     }
 
     pub fn handle_action(&mut self, action: Action) {
@@ -364,6 +489,18 @@ impl App {
         if self.search_mode {
             self.search_input.insert_str(&text);
             self.refresh_data();
+            return;
+        }
+        if self.focus == Focus::Agent && self.import_confirm.is_none() {
+            if let Some(ref mut session) = self.pty_session {
+                let bracketed = session
+                    .terminal()
+                    .lock()
+                    .map(|vt| vt.bracketed_paste())
+                    .unwrap_or(true);
+                let bytes = encode_paste(&text, bracketed);
+                let _ = session.write_bytes(&bytes);
+            }
         }
     }
 
@@ -403,8 +540,11 @@ impl App {
                             }
                         }
                     }
-                } else if mouse.column >= a.x && mouse.column < a.x + a.width {
+                    return;
+                }
+                if mouse.column >= a.x && mouse.column < a.x + a.width {
                     self.focus = Focus::Agent;
+                    self.forward_or_scroll_agent_mouse(mouse);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_divider => {
@@ -412,25 +552,76 @@ impl App {
                 self.sidebar_width = mouse.column.clamp(22, max_w);
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.dragging_divider = false;
+                if self.dragging_divider {
+                    self.dragging_divider = false;
+                } else {
+                    self.forward_or_scroll_agent_mouse(mouse);
+                }
             }
             MouseEventKind::ScrollDown => {
                 let s = self.layout.sidebar_area;
                 if mouse.column >= s.x && mouse.column < s.x + s.width {
                     self.move_selection(1);
+                } else {
+                    self.forward_or_scroll_agent_mouse(mouse);
                 }
             }
             MouseEventKind::ScrollUp => {
                 let s = self.layout.sidebar_area;
                 if mouse.column >= s.x && mouse.column < s.x + s.width {
                     self.move_selection(-1);
+                } else {
+                    self.forward_or_scroll_agent_mouse(mouse);
                 }
             }
-            _ => {}
+            _ => {
+                self.forward_or_scroll_agent_mouse(mouse);
+            }
         }
     }
 
-    pub fn tick(&mut self) {
+    fn forward_or_scroll_agent_mouse(&mut self, mouse: MouseEvent) {
+        let inner = self.layout.agent_inner;
+        if mouse.column < inner.x
+            || mouse.column >= inner.x + inner.width
+            || mouse.row < inner.y
+            || mouse.row >= inner.y + inner.height
+        {
+            return;
+        }
+        let Some(ref mut session) = self.pty_session else {
+            return;
+        };
+
+        let col_1 = (mouse.column - inner.x) + 1;
+        let row_1 = (mouse.row - inner.y) + 1;
+
+        let encoded = if let Ok(mut vt) = session.terminal().lock() {
+            let mode = vt.mouse_protocol_mode();
+            let encoding = vt.mouse_protocol_encoding();
+            if mode == MouseProtocolMode::None {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => vt.scroll_up(3),
+                    MouseEventKind::ScrollDown => vt.scroll_down(3),
+                    _ => {}
+                }
+                None
+            } else {
+                encode_mouse_event(mouse, col_1, row_1, mode, encoding)
+            }
+        } else {
+            None
+        };
+
+        if let Some(bytes) = encoded {
+            let _ = session.write_bytes(&bytes);
+        }
+    }
+
+    /// Cập nhật trạng thái nền: trả về `true` nếu cần vẽ lại màn hình.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+
         while let Ok(q) = self.quota_rx.try_recv() {
             self.quota_refreshing = false;
             if q.available {
@@ -438,17 +629,95 @@ impl App {
                 self.quota_updated_at = now_ms();
             }
             self.quota_data = q;
+            changed = true;
         }
 
         if let Some((_, at)) = &self.status_msg {
             if at.elapsed() >= STATUS_TTL {
                 self.status_msg = None;
+                changed = true;
             }
+        }
+
+        if let Some(ref session) = self.pty_session {
+            if session.take_dirty() {
+                changed = true;
+            }
+        }
+
+        // Chạy state machine import Desktop [D]
+        if self.importer.is_some() && self.pty_session.is_some() {
+            let screen = self
+                .pty_session
+                .as_ref()
+                .map(PtySession::screen_text)
+                .unwrap_or_default();
+            if let Some(ref mut importer) = self.importer {
+                match importer.step(&screen, Instant::now()) {
+                    ImportStepAction::None => {}
+                    ImportStepAction::SendBytes(bytes) => {
+                        if let Some(ref mut session) = self.pty_session {
+                            let _ = session.write_bytes(&bytes);
+                        }
+                        changed = true;
+                    }
+                    ImportStepAction::Finished => {
+                        self.importer = None;
+                        changed = true;
+                    }
+                    ImportStepAction::Aborted(reason) => {
+                        self.importer = None;
+                        self.importing_desktop_id = None;
+                        self.flash_status(reason);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Kiểm tra xem bản clone CLI đã xuất hiện sau khi import chưa
+        if let Some(desk_id) = self.importing_desktop_id.clone() {
+            let started_ms = self
+                .pty_session
+                .as_ref()
+                .map(PtySession::started_ms)
+                .unwrap_or(0);
+            let detected = self.store.find_cli_clone_for_desktop(&desk_id).or_else(|| {
+                if self.importer.is_none() {
+                    find_newest_active_cli_conversation(&self.paths, started_ms)
+                } else {
+                    None
+                }
+            });
+            if let Some(new_id) = detected {
+                self.active_conv_id = Some(new_id);
+                self.importing_desktop_id = None;
+                self.importer = None;
+                self.store.invalidate();
+                self.refresh_data();
+                self.flash_status("Imported to CLI");
+                changed = true;
+            }
+        }
+
+        // Phát hiện tiến trình PTY con vừa kết thúc
+        if self
+            .pty_session
+            .as_mut()
+            .is_some_and(PtySession::has_exited)
+        {
+            self.close_pty_session();
+            self.focus = Focus::Sidebar;
+            self.store.invalidate();
+            self.refresh_data();
+            self.flash_status("Session closed");
+            changed = true;
         }
 
         if self.last_poll.elapsed() >= POLL_INTERVAL {
             self.last_poll = Instant::now();
             self.refresh_data();
+            changed = true;
         }
 
         if !self.quota_refreshing
@@ -456,7 +725,14 @@ impl App {
                 >= Duration::from_millis(QUOTA_REFRESH_INTERVAL_MS as u64)
         {
             self.trigger_quota_refresh();
+            changed = true;
         }
+
+        changed
+    }
+
+    pub fn shutdown(&mut self) {
+        self.close_pty_session();
     }
 }
 
@@ -518,35 +794,46 @@ pub fn run_tui(paths: AppPaths) -> Result<()> {
     terminal.clear()?;
 
     let mut app = App::new(paths, true);
+    let mut needs_redraw = true;
 
     while !app.should_quit {
-        app.tick();
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        if app.tick() {
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            needs_redraw = false;
+        }
 
         if event::poll(EVENT_TICK)? {
-            match event::read()? {
-                Event::Key(key_event) => {
-                    match map_key_event(
-                        key_event,
-                        app.focus,
-                        app.search_mode,
-                        app.active_conv_id.is_some(),
-                    ) {
-                        KeyOutcome::Action(action) => app.handle_action(action),
-                        KeyOutcome::ForwardToPty(_) | KeyOutcome::Ignore => {}
+            loop {
+                match event::read()? {
+                    Event::Key(key_event) => {
+                        app.handle_key_event(key_event);
+                        needs_redraw = true;
                     }
+                    Event::Mouse(mouse_event) => {
+                        let term_w = terminal.size().map(|s| s.width).unwrap_or(120);
+                        app.handle_mouse(mouse_event, term_w);
+                        needs_redraw = true;
+                    }
+                    Event::Paste(text) => {
+                        app.handle_paste(text);
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    Event::FocusGained | Event::FocusLost => {}
                 }
-                Event::Mouse(mouse_event) => {
-                    let term_w = terminal.size().map(|s| s.width).unwrap_or(120);
-                    app.handle_mouse(mouse_event, term_w);
+                if app.should_quit || !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                Event::Paste(text) => app.handle_paste(text),
-                Event::Resize(_, _) => {}
-                Event::FocusGained | Event::FocusLost => {}
             }
         }
     }
 
+    app.shutdown();
     Ok(())
 }
 
@@ -618,5 +905,37 @@ mod tests {
         app.handle_action(Action::SearchCancel);
         assert!(!app.search_mode);
         assert_eq!(app.search_input.as_str(), "");
+    }
+
+    #[test]
+    fn renders_import_confirm_modal_and_handles_cancel() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+        app.import_confirm = Some(ConversationItem {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            raw_title: "Desktop Demo".into(),
+            title: "Desktop Demo".into(),
+            preview: String::new(),
+            step_count: 5,
+            modified_ms: 1000,
+            status: "IDLE".into(),
+            is_running: false,
+            app_data_dir: "antigravity".into(),
+            is_desktop: true,
+            project_dir: None,
+            project_name: "No Project".into(),
+        });
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(rendered.contains("Import Desktop Chat"));
+        assert!(rendered.contains("Desktop Demo"));
+        assert!(rendered.contains("[y] Import"));
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.import_confirm.is_none());
     }
 }

@@ -19,6 +19,7 @@ pub const GREEN: Color = Color::Indexed(78);
 pub const AMBER: Color = Color::Indexed(214);
 pub const RED: Color = Color::Indexed(203);
 pub const BG_SEL: Color = Color::Indexed(237);
+pub const BG_MODAL: Color = Color::Indexed(235);
 pub const BORDER_DIM: Color = Color::Indexed(238);
 
 /// Lưu vùng tọa độ vừa vẽ để xử lý click/cuộn chuột và kéo chia khung chính xác.
@@ -27,6 +28,7 @@ pub struct LayoutRects {
     pub sidebar_area: Rect,
     pub tree_area: Rect,
     pub agent_area: Rect,
+    pub agent_inner: Rect,
     pub divider_x: u16,
 }
 
