@@ -1,7 +1,8 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest, SaveFileRequest};
+use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest, SaveFileRequest, SelectedFiles};
 use ashpd::desktop::ResponseError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +10,16 @@ pub enum PortalOutcome<T> {
     Selected(T),
     Cancelled,
     Unavailable(String),
+}
+
+/// Chạy future D-Bus của `ashpd`/`zbus` trên một `tokio` `current_thread` runtime riêng.
+/// `ashpd 0.10` mặc định dùng Tokio reactor nên bắt buộc phải có context của Tokio 1.x.
+fn run_portal_future<F: Future>(fut: F) -> Result<F::Output, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(rt.block_on(fut))
 }
 
 /// Mở rộng tiền tố `~` hoặc `~/...` thành đường dẫn tuyệt đối theo `HOME`.
@@ -34,25 +45,35 @@ fn map_portal_error<T>(err: ashpd::Error) -> PortalOutcome<T> {
     }
 }
 
-/// Mở hộp thoại chọn thư mục gốc qua D-Bus `xdg-desktop-portal` (tuân thủ cấu hình `niri-portals.conf`),
-/// chỉ fallback sang `zenity` nếu D-Bus portal không khả dụng.
-pub fn pick_directory(title: &str, current_dir: Option<&Path>) -> PortalOutcome<PathBuf> {
+fn run_open_file(
+    title: &str,
+    current_dir: Option<&Path>,
+    directory: bool,
+    multiple: bool,
+) -> Result<Result<SelectedFiles, ashpd::Error>, String> {
     let title_owned = title.to_string();
     let dir_opt = current_dir.filter(|p| p.is_dir()).map(Path::to_path_buf);
 
-    let res = futures_lite::future::block_on(async move {
+    run_portal_future(async move {
         let mut req = OpenFileRequest::default()
             .title(title_owned.as_str())
-            .directory(true)
-            .multiple(false);
+            .directory(directory)
+            .multiple(multiple);
         if let Some(ref d) = dir_opt {
             req = req.current_folder(d)?;
         }
         req.send().await?.response()
-    });
+    })
+}
 
-    match res {
-        Ok(selected) => {
+/// Mở hộp thoại chọn thư mục gốc qua D-Bus `xdg-desktop-portal` (tuân thủ cấu hình `niri-portals.conf`),
+/// chỉ fallback sang `zenity` nếu D-Bus portal không khả dụng.
+pub fn pick_directory(title: &str, current_dir: Option<&Path>) -> PortalOutcome<PathBuf> {
+    match run_open_file(title, current_dir, true, false) {
+        Err(msg) => {
+            zenity_pick_directory(title, current_dir).unwrap_or(PortalOutcome::Unavailable(msg))
+        }
+        Ok(Ok(selected)) => {
             if let Some(uri) = selected.uris().first() {
                 if let Ok(path) = uri.to_file_path() {
                     return PortalOutcome::Selected(path);
@@ -60,7 +81,7 @@ pub fn pick_directory(title: &str, current_dir: Option<&Path>) -> PortalOutcome<
             }
             PortalOutcome::Cancelled
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             let mapped = map_portal_error(err);
             if matches!(mapped, PortalOutcome::Unavailable(_)) {
                 if let Some(fallback) = zenity_pick_directory(title, current_dir) {
@@ -75,22 +96,9 @@ pub fn pick_directory(title: &str, current_dir: Option<&Path>) -> PortalOutcome<
 /// Mở hộp thoại chọn một hoặc nhiều tệp qua `xdg-desktop-portal`.
 #[allow(dead_code)]
 pub fn pick_files(title: &str, current_dir: Option<&Path>) -> PortalOutcome<Vec<PathBuf>> {
-    let title_owned = title.to_string();
-    let dir_opt = current_dir.filter(|p| p.is_dir()).map(Path::to_path_buf);
-
-    let res = futures_lite::future::block_on(async move {
-        let mut req = OpenFileRequest::default()
-            .title(title_owned.as_str())
-            .directory(false)
-            .multiple(true);
-        if let Some(ref d) = dir_opt {
-            req = req.current_folder(d)?;
-        }
-        req.send().await?.response()
-    });
-
-    match res {
-        Ok(selected) => {
+    match run_open_file(title, current_dir, false, true) {
+        Err(msg) => PortalOutcome::Unavailable(msg),
+        Ok(Ok(selected)) => {
             let paths: Vec<PathBuf> = selected
                 .uris()
                 .iter()
@@ -102,7 +110,7 @@ pub fn pick_files(title: &str, current_dir: Option<&Path>) -> PortalOutcome<Vec<
                 PortalOutcome::Selected(paths)
             }
         }
-        Err(err) => map_portal_error(err),
+        Ok(Err(err)) => map_portal_error(err),
     }
 }
 
@@ -111,7 +119,7 @@ pub fn save_markdown_file(suggested_name: &str, title: &str) -> PortalOutcome<Pa
     let title_owned = title.to_string();
     let name_owned = suggested_name.to_string();
 
-    let res = futures_lite::future::block_on(async move {
+    let res = run_portal_future(async move {
         let md_filter = FileFilter::new("Markdown (*.md)").glob("*.md");
         let all_filter = FileFilter::new("All files (*)").glob("*");
         SaveFileRequest::default()
@@ -125,7 +133,10 @@ pub fn save_markdown_file(suggested_name: &str, title: &str) -> PortalOutcome<Pa
     });
 
     match res {
-        Ok(selected) => {
+        Err(msg) => {
+            zenity_save_markdown(suggested_name, title).unwrap_or(PortalOutcome::Unavailable(msg))
+        }
+        Ok(Ok(selected)) => {
             if let Some(uri) = selected.uris().first() {
                 if let Ok(path) = uri.to_file_path() {
                     return PortalOutcome::Selected(path);
@@ -133,7 +144,7 @@ pub fn save_markdown_file(suggested_name: &str, title: &str) -> PortalOutcome<Pa
             }
             PortalOutcome::Cancelled
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             let mapped = map_portal_error(err);
             if matches!(mapped, PortalOutcome::Unavailable(_)) {
                 if let Some(fallback) = zenity_save_markdown(suggested_name, title) {
@@ -218,5 +229,18 @@ mod tests {
             expand_tilde("/tmp/demo", Some(home)),
             PathBuf::from("/tmp/demo")
         );
+    }
+
+    #[test]
+    fn portal_runtime_provides_active_tokio_reactor() {
+        let res = std::thread::spawn(|| {
+            run_portal_future(async {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                42u8
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(res, Ok(42));
     }
 }

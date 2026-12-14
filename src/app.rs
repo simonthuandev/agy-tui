@@ -1121,18 +1121,21 @@ impl Drop for TerminalGuard {
 }
 
 fn install_panic_hook() {
+    let main_thread = thread::current().id();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let mut stdout = io::stdout();
-        let _ = execute!(
-            stdout,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-        prev(info);
+        if thread::current().id() == main_thread {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(
+                stdout,
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            prev(info);
+        }
     }));
 }
 
