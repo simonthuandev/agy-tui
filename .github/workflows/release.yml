@@ -66,11 +66,17 @@ jobs:
         if: matrix.builder == 'musl-gcc'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Install Zig & cargo-zigbuild (aarch64)
+      - name: Install Zig (aarch64)
+        if: matrix.builder == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild (aarch64)
         if: matrix.builder == 'zigbuild'
         uses: taiki-e/install-action@v2
         with:
-          tool: zig,cargo-zigbuild
+          tool: cargo-zigbuild
 
       - name: Build static musl release binary (musl-gcc)
         if: matrix.builder == 'musl-gcc'
