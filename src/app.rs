@@ -18,6 +18,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui_image::picker::Picker;
 use vt100::MouseProtocolMode;
 
 use crate::config::AppPaths;
@@ -37,8 +38,9 @@ use crate::keymap::{
 use crate::pty::importer::{DesktopImporter, ImportStepAction};
 use crate::pty::session::PtySession;
 use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
-use crate::system::clipboard;
+use crate::system::clipboard::{self, ClipboardContent};
 use crate::system::portal::{self, PortalOutcome};
+use crate::ui::clip_preview::{ClipPreviewOutcome, ClipPreviewState};
 use crate::ui::copy_mode::{CopyModeState, CopyOutcome};
 use crate::ui::modals::ModalState;
 use crate::ui::sidebar::{flatten_tree, SidebarRow};
@@ -56,6 +58,8 @@ pub enum BgResult {
         result: std::result::Result<(), String>,
     },
     PickedFolder(PortalOutcome<PathBuf>),
+    PickedFiles(PortalOutcome<Vec<PathBuf>>),
+    LoadedClipboard(ClipboardContent),
     Exported {
         status: String,
     },
@@ -91,6 +95,10 @@ pub struct App {
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
     pub copy_mode: Option<CopyModeState>,
+    image_picker: Picker,
+    pub clip_preview: Option<ClipPreviewState>,
+    picking_files: bool,
+    loading_clipboard: bool,
     pending_osc52: Option<String>,
     pub modal: Option<ModalState>,
     pub importing_desktop_id: Option<String>,
@@ -139,6 +147,10 @@ impl App {
             layout: LayoutRects::default(),
             pty_session: None,
             copy_mode: None,
+            image_picker: Picker::halfblocks(),
+            clip_preview: None,
+            picking_files: false,
+            loading_clipboard: false,
             pending_osc52: None,
             modal: None,
             importing_desktop_id: None,
@@ -153,6 +165,10 @@ impl App {
             app.trigger_quota_refresh();
         }
         app
+    }
+
+    pub fn set_image_picker(&mut self, picker: Picker) {
+        self.image_picker = picker;
     }
 
     pub fn effective_quota(&self) -> &QuotaData {
@@ -453,6 +469,118 @@ impl App {
         });
     }
 
+    fn active_start_dir(&self) -> PathBuf {
+        if let Some(ref session) = self.pty_session {
+            let cwd = session.cwd();
+            if cwd.is_dir() && cwd != self.paths.no_project_dir {
+                return cwd.to_path_buf();
+            }
+        }
+        if let (Some(dir), _) = self.selected_project_context() {
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            let downloads = home.join("Downloads");
+            if downloads.is_dir() {
+                return downloads;
+            }
+            if home.is_dir() {
+                return home;
+            }
+        }
+        PathBuf::from("/")
+    }
+
+    fn inject_text_to_pty(&mut self, text: &str) -> bool {
+        let Some(ref mut session) = self.pty_session else {
+            return false;
+        };
+        let bracketed = session
+            .terminal()
+            .lock()
+            .map(|vt| vt.bracketed_paste())
+            .unwrap_or(true);
+        let bytes = encode_paste(text, bracketed);
+        if session.write_bytes(&bytes).is_ok() {
+            self.focus = Focus::Agent;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_clip_preview_key(&mut self, key_event: KeyEvent) {
+        let Some(outcome) = self
+            .clip_preview
+            .as_ref()
+            .map(|preview| preview.handle_key(key_event))
+        else {
+            return;
+        };
+
+        match outcome {
+            ClipPreviewOutcome::Stay => {}
+            ClipPreviewOutcome::Cancel => {
+                self.clip_preview = None;
+            }
+            ClipPreviewOutcome::SaveAndInsertImage { bytes, ext } => {
+                self.clip_preview = None;
+                match clipboard::save_clipboard_image(
+                    &self.paths,
+                    self.active_conv_id.as_deref(),
+                    &bytes,
+                    &ext,
+                ) {
+                    Ok(saved_path) => {
+                        let prompt_text = clipboard::format_paths_for_prompt(&[&saved_path]);
+                        let name = saved_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image");
+                        if self.inject_text_to_pty(&prompt_text) {
+                            self.flash_status(format!("Inserted {name}"));
+                        } else {
+                            self.flash_status(format!(
+                                "Saved {} (open a chat to insert)",
+                                saved_path.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.flash_status(format!("Save image failed: {err}"));
+                    }
+                }
+            }
+            ClipPreviewOutcome::NativeCtrlV => {
+                self.clip_preview = None;
+                if let Some(ref mut session) = self.pty_session {
+                    if session.write_bytes(b"\x16").is_ok() {
+                        self.focus = Focus::Agent;
+                        self.flash_status("Sent Ctrl+V to agy");
+                    } else {
+                        self.flash_status("Failed to write Ctrl+V to agy");
+                    }
+                } else {
+                    self.flash_status("Open a conversation first");
+                }
+            }
+            ClipPreviewOutcome::InsertPaths(paths) => {
+                self.clip_preview = None;
+                let count = paths.len();
+                let prompt_text = clipboard::format_paths_for_prompt(&paths);
+                if prompt_text.is_empty() {
+                    self.flash_status("No valid paths to insert");
+                } else if self.inject_text_to_pty(&prompt_text) {
+                    self.flash_status(format!("Inserted {count} path(s)"));
+                } else {
+                    self.flash_status("Open a conversation first");
+                }
+            }
+        }
+    }
+
     fn handle_modal_key(&mut self, key_event: KeyEvent) {
         if key_event.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key_event.code, KeyCode::Char('c' | 'C'))
@@ -597,6 +725,11 @@ impl App {
             return;
         }
 
+        if self.clip_preview.is_some() {
+            self.handle_clip_preview_key(key_event);
+            return;
+        }
+
         if self.modal.is_some() {
             self.handle_modal_key(key_event);
             return;
@@ -680,10 +813,33 @@ impl App {
                 }
             }
             Action::PickFiles => {
-                self.flash_status("Portal File Picker (Alt+e) lands in Phase 6");
+                if self.pty_session.is_none() {
+                    self.flash_status("Open a conversation first");
+                    return;
+                }
+                if self.picking_files {
+                    return;
+                }
+                self.picking_files = true;
+                self.flash_status("Opening file picker…");
+                let start_dir = self.active_start_dir();
+                let tx = self.bg_tx.clone();
+                thread::spawn(move || {
+                    let outcome = portal::pick_files("Select Files or Images", Some(&start_dir));
+                    let _ = tx.send(BgResult::PickedFiles(outcome));
+                });
             }
             Action::PreviewClipboard => {
-                self.flash_status("Clipboard Image Preview (Alt+p) lands in Phase 6");
+                if self.loading_clipboard {
+                    return;
+                }
+                self.loading_clipboard = true;
+                self.flash_status("Reading clipboard…");
+                let tx = self.bg_tx.clone();
+                thread::spawn(move || {
+                    let content = clipboard::read_clipboard_content();
+                    let _ = tx.send(BgResult::LoadedClipboard(content));
+                });
             }
             Action::ToggleScope => {
                 self.scope = match self.scope {
@@ -830,6 +986,9 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: String) {
+        if self.clip_preview.is_some() {
+            return;
+        }
         if let Some(ref mut modal) = self.modal {
             match modal {
                 ModalState::Rename { input, error, .. }
@@ -851,20 +1010,12 @@ impl App {
                 cm.handle_paste(&text);
                 return;
             }
-            if let Some(ref mut session) = self.pty_session {
-                let bracketed = session
-                    .terminal()
-                    .lock()
-                    .map(|vt| vt.bracketed_paste())
-                    .unwrap_or(true);
-                let bytes = encode_paste(&text, bracketed);
-                let _ = session.write_bytes(&bytes);
-            }
+            let _ = self.inject_text_to_pty(&text);
         }
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, term_width: u16) {
-        if self.modal.is_some() {
+        if self.clip_preview.is_some() || self.modal.is_some() {
             return;
         }
         let div_x = self.layout.divider_x;
@@ -1036,6 +1187,34 @@ impl App {
                             }
                         }
                     }
+                }
+                BgResult::PickedFiles(outcome) => {
+                    self.picking_files = false;
+                    match outcome {
+                        PortalOutcome::Selected(paths) => {
+                            let count = paths.len();
+                            let prompt_text = clipboard::format_paths_for_prompt(&paths);
+                            if prompt_text.is_empty() {
+                                self.flash_status("No files selected");
+                            } else if self.inject_text_to_pty(&prompt_text) {
+                                self.flash_status(format!("Inserted {count} file(s)"));
+                            } else {
+                                self.flash_status("Open a conversation first");
+                            }
+                        }
+                        PortalOutcome::Cancelled => {
+                            self.flash_status("File pick cancelled");
+                        }
+                        PortalOutcome::Unavailable(reason) => {
+                            self.flash_status(format!("File picker failed: {reason}"));
+                        }
+                    }
+                }
+                BgResult::LoadedClipboard(content) => {
+                    self.loading_clipboard = false;
+                    self.status_msg = None;
+                    self.clip_preview =
+                        Some(ClipPreviewState::from_content(content, &self.image_picker));
                 }
                 BgResult::Exported { status } => {
                     self.exporting = false;
@@ -1218,11 +1397,13 @@ fn install_panic_hook() {
 pub fn run_tui(paths: AppPaths) -> Result<()> {
     install_panic_hook();
     let _guard = TerminalGuard::enter()?;
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let mut app = App::new(paths, true);
+    app.set_image_picker(picker);
     let mut needs_redraw = true;
 
     while !app.should_quit {
@@ -1487,5 +1668,41 @@ mod tests {
         assert!(app.pty_session.is_none());
         assert!(app.active_conv_id.is_none());
         assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn handles_clip_preview_modal_routing_and_rendering() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        // Chưa mở session mà bấm Alt+e -> báo nhắc mở cuộc trò chuyện trước
+        app.handle_action(Action::PickFiles);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Open a conversation")));
+
+        // Nạp kết quả clipboard rỗng qua kênh nền BgResult
+        app.loading_clipboard = true;
+        app.clip_preview = Some(ClipPreviewState::from_content(
+            ClipboardContent::Empty {
+                detected_mimes: vec!["text/plain".into()],
+            },
+            &app.image_picker,
+        ));
+        app.loading_clipboard = false;
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(rendered.contains("Clipboard Preview"));
+        assert!(rendered.contains("does not contain"));
+
+        // Nhấn Esc phải đóng popup clip_preview trước mà không làm thoát app
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.clip_preview.is_none());
+        assert!(!app.should_quit);
     }
 }

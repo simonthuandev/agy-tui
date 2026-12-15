@@ -1,4 +1,5 @@
 pub mod agent_pane;
+pub mod clip_preview;
 pub mod copy_mode;
 pub mod modals;
 pub mod sidebar;
@@ -57,4 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     sidebar::render(frame, sidebar_area, app);
     agent_pane::render(frame, agent_area, app);
+    if let Some(ref mut preview) = app.clip_preview {
+        clip_preview::render(frame, area, preview);
+    }
 }

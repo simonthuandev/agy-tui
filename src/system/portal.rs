@@ -105,11 +105,12 @@ pub fn pick_directory(title: &str, current_dir: Option<&Path>) -> PortalOutcome<
     }
 }
 
-/// Mở hộp thoại chọn một hoặc nhiều tệp qua `xdg-desktop-portal`.
-#[allow(dead_code)]
+/// Mở hộp thoại chọn một hoặc nhiều tệp qua `xdg-desktop-portal` (fallback `zenity` nếu portal không khả dụng).
 pub fn pick_files(title: &str, current_dir: Option<&Path>) -> PortalOutcome<Vec<PathBuf>> {
     match run_open_file(title, current_dir, false, true) {
-        Err(msg) => PortalOutcome::Unavailable(msg),
+        Err(msg) => {
+            zenity_pick_files(title, current_dir).unwrap_or(PortalOutcome::Unavailable(msg))
+        }
         Ok(Ok(selected)) => {
             let paths: Vec<PathBuf> = selected
                 .uris()
@@ -122,7 +123,15 @@ pub fn pick_files(title: &str, current_dir: Option<&Path>) -> PortalOutcome<Vec<
                 PortalOutcome::Selected(paths)
             }
         }
-        Ok(Err(err)) => map_portal_error(err),
+        Ok(Err(err)) => {
+            let mapped = map_portal_error(err);
+            if matches!(mapped, PortalOutcome::Unavailable(_)) {
+                if let Some(fallback) = zenity_pick_files(title, current_dir) {
+                    return fallback;
+                }
+            }
+            mapped
+        }
     }
 }
 
@@ -168,12 +177,7 @@ pub fn save_markdown_file(suggested_name: &str, title: &str) -> PortalOutcome<Pa
     }
 }
 
-fn zenity_pick_directory(
-    title: &str,
-    current_dir: Option<&Path>,
-) -> Option<PortalOutcome<PathBuf>> {
-    let mut cmd = Command::new("zenity");
-    cmd.args(["--file-selection", "--directory", "--title", title]);
+fn append_zenity_dir_flag(cmd: &mut Command, current_dir: Option<&Path>) {
     if let Some(d) = current_dir.filter(|p| p.is_dir()) {
         let mut arg = d.display().to_string();
         if !arg.ends_with('/') {
@@ -181,6 +185,46 @@ fn zenity_pick_directory(
         }
         cmd.args(["--filename", &arg]);
     }
+}
+
+fn zenity_pick_files(
+    title: &str,
+    current_dir: Option<&Path>,
+) -> Option<PortalOutcome<Vec<PathBuf>>> {
+    let mut cmd = Command::new("zenity");
+    cmd.args([
+        "--file-selection",
+        "--multiple",
+        "--separator=\n",
+        "--title",
+        title,
+    ]);
+    append_zenity_dir_flag(&mut cmd, current_dir);
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            return Some(PortalOutcome::Cancelled);
+        }
+        return Some(PortalOutcome::Selected(paths));
+    } else if out.status.code() == Some(1) {
+        return Some(PortalOutcome::Cancelled);
+    }
+    None
+}
+
+fn zenity_pick_directory(
+    title: &str,
+    current_dir: Option<&Path>,
+) -> Option<PortalOutcome<PathBuf>> {
+    let mut cmd = Command::new("zenity");
+    cmd.args(["--file-selection", "--directory", "--title", title]);
+    append_zenity_dir_flag(&mut cmd, current_dir);
     let out = cmd.output().ok()?;
     if out.status.success() {
         let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
