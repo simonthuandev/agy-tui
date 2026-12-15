@@ -25,6 +25,7 @@ pub struct VtTerminal {
     parser: vt100::Parser,
     rows: u16,
     cols: u16,
+    pending_esc: Vec<u8>,
 }
 
 fn nz_u16(v: u16) -> NonZeroU16 {
@@ -39,11 +40,101 @@ impl VtTerminal {
             parser: vt100::Parser::new(nz_u16(safe_rows), nz_u16(safe_cols), SCROLLBACK_LEN),
             rows: safe_rows,
             cols: safe_cols,
+            pending_esc: Vec::new(),
         }
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        let owned;
+        let data: &[u8] = if self.pending_esc.is_empty() {
+            bytes
+        } else {
+            let mut buf = std::mem::take(&mut self.pending_esc);
+            buf.extend_from_slice(bytes);
+            owned = buf;
+            &owned
+        };
+
+        let mut chunk_start = 0usize;
+        let mut i = 0usize;
+
+        while i < data.len() {
+            let Some(rel) = data[i..].iter().position(|&b| b == 0x1b) else {
+                break;
+            };
+            i += rel;
+
+            if i + 1 >= data.len() {
+                if chunk_start < i {
+                    self.parser.process(&data[chunk_start..i]);
+                }
+                self.pending_esc.extend_from_slice(&data[i..]);
+                return;
+            }
+
+            if data[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < data.len() && matches!(data[j], 0x20..=0x3f) {
+                    j += 1;
+                }
+
+                if j >= data.len() {
+                    if j - i < 32 {
+                        if chunk_start < i {
+                            self.parser.process(&data[chunk_start..i]);
+                        }
+                        self.pending_esc.extend_from_slice(&data[i..]);
+                        return;
+                    }
+                    i = j;
+                    continue;
+                }
+
+                let final_byte = data[j];
+                let param_bytes = &data[i + 2..j];
+                if matches!(final_byte, b'Z' | b'I')
+                    && matches!(final_byte, 0x40..=0x7e)
+                    && param_bytes.iter().all(|b| b.is_ascii_digit())
+                {
+                    if chunk_start < i {
+                        self.parser.process(&data[chunk_start..i]);
+                    }
+                    let n = if param_bytes.is_empty() {
+                        1
+                    } else {
+                        std::str::from_utf8(param_bytes)
+                            .ok()
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .unwrap_or(u16::MAX)
+                            .max(1)
+                    };
+                    let (_, cur_col) = self.parser.screen().cursor_position();
+                    let target_col = if final_byte == b'Z' {
+                        let first_stop = if cur_col % 8 == 0 {
+                            cur_col.saturating_sub(8)
+                        } else {
+                            cur_col - (cur_col % 8)
+                        };
+                        first_stop.saturating_sub((n - 1).saturating_mul(8))
+                    } else {
+                        let max_col = self.cols.saturating_sub(1);
+                        ((cur_col / 8).saturating_add(n).saturating_mul(8)).min(max_col)
+                    };
+                    let cha = format!("\x1b[{}G", target_col + 1);
+                    self.parser.process(cha.as_bytes());
+                    i = j + 1;
+                    chunk_start = i;
+                } else {
+                    i = j + 1;
+                }
+            } else {
+                i += 2;
+            }
+        }
+
+        if chunk_start < data.len() {
+            self.parser.process(&data[chunk_start..]);
+        }
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
@@ -313,5 +404,39 @@ mod tests {
 
         let expected: Vec<String> = (0..25).map(|i| format!("ROW_{i:02}")).collect();
         assert_eq!(text_lines, expected);
+    }
+
+    #[test]
+    fn handles_cbt_and_cht_including_split_chunks() {
+        let mut vt = VtTerminal::new(5, 60);
+
+        // Đưa con trỏ tới cột 35 rồi phát CSI 4Z -> phải lùi về tab stop cột 8
+        vt.process(b"\x1b[1;36H");
+        assert_eq!(vt.cursor_position(), (0, 35));
+        vt.process(b"\x1b[4Z");
+        assert_eq!(vt.cursor_position(), (0, 8));
+
+        // Đảm bảo text bên phải không bị ghi đè khi viết tiếp từ cột 8
+        vt.process(b"\x1b[1;36HKEEP");
+        vt.process(b"\x1b[1;36H\x1b[4ZX");
+        let row0 = vt.screen_text();
+        let line0 = row0.lines().next().unwrap_or("");
+        assert!(
+            line0.contains("X") && line0.contains("KEEP"),
+            "line0: {line0:?}"
+        );
+
+        // Từ cột 16 lùi 1 tab (\x1b[Z) -> cột 8
+        vt.process(b"\x1b[2;17H\x1b[Z");
+        assert_eq!(vt.cursor_position(), (1, 8));
+
+        // Từ cột 3 tiến 2 tab (\x1b[2I) -> cột 16
+        vt.process(b"\x1b[3;4H\x1b[2I");
+        assert_eq!(vt.cursor_position(), (2, 16));
+
+        // Bị tách chunk ngay giữa chuỗi CSI \x1b[ | 4Z
+        vt.process(b"\x1b[4;36H\x1b[");
+        vt.process(b"4Z");
+        assert_eq!(vt.cursor_position(), (3, 8));
     }
 }

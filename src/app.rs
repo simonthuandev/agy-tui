@@ -414,7 +414,17 @@ impl App {
         });
     }
 
+    fn close_active_pty_for(&mut self, conv_id: &str) {
+        if self.active_conv_id.as_deref() == Some(conv_id)
+            || self.importing_desktop_id.as_deref() == Some(conv_id)
+        {
+            self.close_pty_session();
+            self.focus = Focus::Sidebar;
+        }
+    }
+
     fn start_delete(&mut self, item: ConversationItem) {
+        self.close_active_pty_for(&item.id);
         self.modal = Some(ModalState::DeleteConfirm {
             item: item.clone(),
             busy: true,
@@ -999,10 +1009,7 @@ impl App {
                     self.modal = None;
                     match result {
                         Ok(()) => {
-                            if self.active_conv_id.as_deref() == Some(id.as_str()) {
-                                self.close_pty_session();
-                                self.focus = Focus::Sidebar;
-                            }
+                            self.close_active_pty_for(&id);
                             self.store.invalidate();
                             self.refresh_data();
                             self.flash_status("Deleted conversation");
@@ -1451,5 +1458,34 @@ mod tests {
         assert!(rendered.contains("COPY MODE"));
         assert!(rendered.contains("[0/"));
         assert!(rendered.contains("Scrollback line 2"));
+    }
+
+    #[test]
+    fn closing_active_pty_for_deleted_id_frees_lock_and_keeps_unrelated_session() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        let target_id = "11111111-1111-1111-1111-111111111111";
+        let other_id = "22222222-2222-2222-2222-222222222222";
+
+        let session =
+            PtySession::spawn_command(Path::new("/bin/sleep"), &["5"], Path::new("/tmp"), 10, 40)
+                .unwrap();
+        app.pty_session = Some(session);
+        app.active_conv_id = Some(target_id.to_string());
+        app.focus = Focus::Agent;
+
+        // Xóa ID khác không được đóng PTY đang mở
+        app.close_active_pty_for(other_id);
+        assert!(app.pty_session.is_some());
+        assert_eq!(app.active_conv_id.as_deref(), Some(target_id));
+        assert_eq!(app.focus, Focus::Agent);
+
+        // Xóa đúng ID đang mở phải đóng PTY ngay và trả focus về Sidebar
+        app.close_active_pty_for(target_id);
+        assert!(app.pty_session.is_none());
+        assert!(app.active_conv_id.is_none());
+        assert_eq!(app.focus, Focus::Sidebar);
     }
 }

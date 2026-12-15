@@ -675,6 +675,15 @@ pub fn remove_empty_brain_dir(brain_dir: &Path, conversation_id: &str) -> bool {
     fs::remove_dir_all(&target).is_ok()
 }
 
+fn validate_clean_output(stdout: &str, stderr: &str) -> Result<()> {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("skipped") && lower.contains("active conversation") {
+        bail!("Conversation is open in another process");
+    }
+    Ok(())
+}
+
 /// Xóa cuộc trò chuyện CLI bằng `agy conversations clean --yes <id>` và dọn `brain/<id>` rỗng.
 pub fn delete_cli_conversation(
     paths: &AppPaths,
@@ -699,6 +708,9 @@ pub fn delete_cli_conversation(
             .unwrap_or("Delete failed");
         bail!("{msg}");
     }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    validate_clean_output(&stdout, &stderr)?;
     remove_empty_brain_dir(&paths.brain_dir, conversation_id);
     Ok(())
 }
@@ -974,5 +986,16 @@ mod tests {
 
         assert!(!remove_empty_brain_dir(&brain, nonempty_id));
         assert!(brain.join(nonempty_id).exists());
+    }
+
+    #[test]
+    fn validate_clean_output_rejects_skipped_active_conversation() {
+        validate_clean_output("Deleted 1 conversation(s).\n", "").unwrap();
+        let err = validate_clean_output(
+            "No conversations matched.\nSkipped 1 active conversation(s) currently open in another process.\n",
+            "",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("another process"));
     }
 }
