@@ -1,5 +1,6 @@
 # Build artifacts của Cargo (rất nặng, không commit)
 /target/
+/.cargo/config.toml
 
 # File tạm của editor / hệ thống
 *.swp

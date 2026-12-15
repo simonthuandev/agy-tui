@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Standalone ultra-lightweight Rust TUI wrapper for Antigravity CLI"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/simonthuandev/agy-tui"
+keywords = ["tui", "ratatui", "antigravity", "cli", "terminal"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
@@ -27,6 +31,6 @@ tempfile = "3"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = true
 codegen-units = 1
 strip = true

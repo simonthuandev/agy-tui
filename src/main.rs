@@ -95,7 +95,40 @@ fn run_data_check(paths: &AppPaths) {
     }
 }
 
+fn help_text() -> String {
+    format!(
+        "\
+agy-tui {} — Standalone ultra-lightweight Rust TUI wrapper for Antigravity CLI
+
+USAGE:
+    agy-tui [OPTIONS]
+
+OPTIONS:
+    -h, --help          Print help information
+    -V, --version       Print version information
+        --check-data    Inspect SQLite conversations, latest context, and quotas
+
+KEYBINDINGS:
+    Alt+h/l, Alt+←/→    Switch focus between Sidebar and Agent pane
+    Alt+v, Alt+[        Enter built-in Vim Copy Mode (scrollback + yank)
+    Alt+e               Pick one or more files/images via desktop portal
+    Alt+p               Preview clipboard image/files before inserting
+    Alt+s               Toggle [CLI] vs [All] (CLI + Desktop [D]) conversations
+    Alt+r               Refresh conversations & Model Quotas
+    Alt+- / Alt+=       Shrink / grow Sidebar width
+    a / r / d / e       New / Rename / Delete / Export Markdown (in Sidebar)
+    q                   Quit agy-tui
+",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn main() {
+    if env::args().any(|a| a == "-h" || a == "--help") {
+        print!("{}", help_text());
+        return;
+    }
+
     if env::args().any(|a| a == "--version" || a == "-V") {
         println!("agy-tui {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -114,5 +147,19 @@ fn main() {
     if let Err(err) = app::run_tui(paths) {
         eprintln!("Lỗi chạy agy-tui: {err:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_text_includes_cli_flags_and_alt_focus_shortcuts() {
+        let txt = help_text();
+        assert!(txt.contains("--help"));
+        assert!(txt.contains("--version"));
+        assert!(txt.contains("--check-data"));
+        assert!(txt.contains("Alt+h/l"));
     }
 }
