@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -323,83 +323,130 @@ impl ConversationStore {
         map.desktop_to_cli.get(desktop_id).cloned()
     }
 
-    fn read_rows(&mut self) -> &[ConversationItem] {
-        let db_fp = file_fingerprint(&self.paths.summaries_db);
+    fn db_fingerprint_pair(db_path: &Path) -> (String, String) {
+        let db_fp = file_fingerprint(db_path);
         if db_fp.is_empty() {
-            self.last_key.clear();
-            self.last_rows.clear();
-            return &self.last_rows;
+            return (String::new(), String::new());
         }
-        let mut wal_path = self.paths.summaries_db.as_os_str().to_os_string();
+        let mut wal_path = db_path.as_os_str().to_os_string();
         wal_path.push("-wal");
         let wal_fp = file_fingerprint(Path::new(&wal_path));
-        let cache_key = format!("{db_fp}|{wal_fp}");
-        if cache_key == self.last_key {
-            return &self.last_rows;
-        }
+        (db_fp, wal_fp)
+    }
 
-        let Some(conn) = open_sqlite_readonly(&self.paths.summaries_db) else {
-            return &self.last_rows;
-        };
-
-        let Ok(mut stmt) = conn.prepare(
+    fn query_summaries_db(
+        db_path: &Path,
+        no_proj_dir: &Path,
+        desktop_only: bool,
+    ) -> Option<Vec<ConversationItem>> {
+        let conn = open_sqlite_readonly(db_path)?;
+        let sql = if desktop_only {
             "SELECT conversation_id, title, preview, step_count, last_modified_time,
                     workspace_uris, status, app_data_dir
              FROM conversation_summaries
              WHERE nesting_depth = 0
                AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
-             ORDER BY last_modified_time DESC",
-        ) else {
-            return &self.last_rows;
+               AND app_data_dir = 'antigravity'
+             ORDER BY last_modified_time DESC"
+        } else {
+            "SELECT conversation_id, title, preview, step_count, last_modified_time,
+                    workspace_uris, status, app_data_dir
+             FROM conversation_summaries
+             WHERE nesting_depth = 0
+               AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+             ORDER BY last_modified_time DESC"
         };
 
-        let no_proj_dir = self.paths.no_project_dir.clone();
-        let Ok(mapped) = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let raw_title_opt: Option<String> = row.get(1)?;
-            let preview_opt: Option<String> = row.get(2)?;
-            let step_count: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
-            let modified_val: Value = row.get(4)?;
-            let workspace_opt: Option<String> = row.get(5)?;
-            let status_opt: Option<String> = row.get(6)?;
-            let app_data_opt: Option<String> = row.get(7)?;
+        let mut stmt = conn.prepare(sql).ok()?;
+        let mapped = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let raw_title_opt: Option<String> = row.get(1)?;
+                let preview_opt: Option<String> = row.get(2)?;
+                let step_count: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+                let modified_val: Value = row.get(4)?;
+                let workspace_opt: Option<String> = row.get(5)?;
+                let status_opt: Option<String> = row.get(6)?;
+                let app_data_opt: Option<String> = row.get(7)?;
 
-            let raw_title = raw_title_opt.as_deref().unwrap_or("").trim().to_string();
-            let title = resolve_title(raw_title_opt.as_deref(), preview_opt.as_deref());
-            let preview = preview_opt.unwrap_or_default();
-            let modified_ms = value_to_timestamp_ms(modified_val);
-            let status = status_opt.unwrap_or_default();
-            let upper_status = status.to_ascii_uppercase();
-            let is_running = upper_status.contains("RUNNING") || upper_status.contains("ACTIVE");
-            let app_data_dir = app_data_opt
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "antigravity-cli".to_string());
-            let is_desktop = app_data_dir == "antigravity";
-            let (project_dir, project_name) =
-                parse_workspace(workspace_opt.as_deref(), &no_proj_dir);
+                let raw_title = raw_title_opt.as_deref().unwrap_or("").trim().to_string();
+                let title = resolve_title(raw_title_opt.as_deref(), preview_opt.as_deref());
+                let preview = preview_opt.unwrap_or_default();
+                let modified_ms = value_to_timestamp_ms(modified_val);
+                let status = status_opt.unwrap_or_default();
+                let upper_status = status.to_ascii_uppercase();
+                let is_running =
+                    upper_status.contains("RUNNING") || upper_status.contains("ACTIVE");
+                let app_data_dir = app_data_opt
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "antigravity-cli".to_string());
+                let is_desktop = app_data_dir == "antigravity";
+                let (project_dir, project_name) =
+                    parse_workspace(workspace_opt.as_deref(), no_proj_dir);
 
-            Ok(ConversationItem {
-                id,
-                raw_title,
-                title,
-                preview,
-                step_count,
-                modified_ms,
-                status,
-                is_running,
-                app_data_dir,
-                is_desktop,
-                project_dir,
-                project_name,
+                Ok(ConversationItem {
+                    id,
+                    raw_title,
+                    title,
+                    preview,
+                    step_count,
+                    modified_ms,
+                    status,
+                    is_running,
+                    app_data_dir,
+                    is_desktop,
+                    project_dir,
+                    project_name,
+                })
             })
-        }) else {
+            .ok()?;
+
+        Some(mapped.flatten().collect())
+    }
+
+    fn read_rows(&mut self) -> &[ConversationItem] {
+        let desk_db_path = self.paths.desktop_summaries_db();
+        let (cli_db_fp, cli_wal_fp) = Self::db_fingerprint_pair(&self.paths.summaries_db);
+        let (desk_db_fp, desk_wal_fp) = Self::db_fingerprint_pair(&desk_db_path);
+
+        if cli_db_fp.is_empty() && desk_db_fp.is_empty() {
+            self.last_key.clear();
+            self.last_rows.clear();
             return &self.last_rows;
+        }
+
+        let cache_key = format!("{cli_db_fp}|{cli_wal_fp}|{desk_db_fp}|{desk_wal_fp}");
+        if cache_key == self.last_key {
+            return &self.last_rows;
+        }
+
+        let mut rows = if !cli_db_fp.is_empty() {
+            let Some(cli_rows) = Self::query_summaries_db(
+                &self.paths.summaries_db,
+                &self.paths.no_project_dir,
+                false,
+            ) else {
+                return &self.last_rows;
+            };
+            cli_rows
+        } else {
+            Vec::new()
         };
 
-        let mut rows = Vec::new();
-        for item in mapped.flatten() {
-            rows.push(item);
+        if !desk_db_fp.is_empty() {
+            if let Some(desk_rows) =
+                Self::query_summaries_db(&desk_db_path, &self.paths.no_project_dir, true)
+            {
+                let seen_ids: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+                for item in desk_rows {
+                    if !seen_ids.contains(&item.id) {
+                        rows.push(item);
+                    }
+                }
+            }
         }
+
+        rows.sort_by_key(|item| std::cmp::Reverse(item.modified_ms));
         self.last_key = cache_key;
         self.last_rows = rows;
         &self.last_rows
@@ -810,8 +857,11 @@ mod tests {
         paths
     }
 
-    fn create_summaries_db(paths: &AppPaths) -> Connection {
-        let conn = Connection::open(&paths.summaries_db).unwrap();
+    fn create_summaries_db_at(db_path: &Path) -> Connection {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE conversation_summaries (
                 conversation_id TEXT PRIMARY KEY,
@@ -833,6 +883,10 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    fn create_summaries_db(paths: &AppPaths) -> Connection {
+        create_summaries_db_at(&paths.summaries_db)
     }
 
     #[test]
@@ -997,5 +1051,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("another process"));
+    }
+
+    #[test]
+    fn merges_desktop_summaries_db_without_reviving_stale_cli_rows() {
+        let tmp = TempDir::new().unwrap();
+        let paths = setup_test_paths(&tmp);
+        let cli_conn = create_summaries_db(&paths);
+        let desk_conn = create_summaries_db_at(&paths.desktop_summaries_db());
+
+        let cli_id = "11111111-1111-1111-1111-111111111111";
+        let desk_id = "84a9a20a-2657-41d1-8c4b-bbf8e117083e";
+        let stale_cli_id = "99999999-9999-9999-9999-999999999999";
+
+        cli_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Active CLI', '', 4, '2026-12-15T04:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+                params![cli_id],
+            )
+            .unwrap();
+        // Desktop DB giữ cả dòng gốc [D] lẫn dòng cũ của CLI (đã bị xoá khỏi CLI DB)
+        desk_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Disable Auto Format On Save', '', 19, '2026-12-08T14:53:47Z', ?2, 'IDLE', '', 'antigravity', NULL, 0)",
+                params![desk_id, r#"["file:///home/chennan/.config/nvim"]"#],
+            )
+            .unwrap();
+        desk_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Deleted CLI Chat', '', 2, '2026-12-10T10:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+                params![stale_cli_id],
+            )
+            .unwrap();
+
+        let mut store = ConversationStore::new(paths);
+
+        let cli_only = store.list(ListScope::Cli, "");
+        assert_eq!(cli_only.len(), 1);
+        assert_eq!(cli_only[0].conversations.len(), 1);
+        assert_eq!(cli_only[0].conversations[0].id, cli_id);
+
+        let all = store.list(ListScope::All, "");
+        let ids: Vec<String> = all
+            .iter()
+            .flat_map(|g| g.conversations.iter().map(|c| c.id.clone()))
+            .collect();
+        assert!(ids.contains(&cli_id.to_string()));
+        assert!(ids.contains(&desk_id.to_string()));
+        assert!(!ids.contains(&stale_cli_id.to_string()));
+        let desk_item = all
+            .iter()
+            .flat_map(|g| g.conversations.iter())
+            .find(|c| c.id == desk_id)
+            .unwrap();
+        assert!(desk_item.is_desktop);
     }
 }

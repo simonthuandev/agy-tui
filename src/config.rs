@@ -62,6 +62,11 @@ impl AppPaths {
         self.annotations_dir.join(format!("{id}.pbtxt"))
     }
 
+    /// Đường dẫn SQLite index gốc của Antigravity Desktop: `<desktop_dir>/conversation_summaries.db`.
+    pub fn desktop_summaries_db(&self) -> PathBuf {
+        self.desktop_dir.join("conversation_summaries.db")
+    }
+
     /// Đường dẫn file trạng thái `<cli_dir>/antigravity_state.pbtxt`.
     pub fn state_pbtxt(&self) -> PathBuf {
         self.cli_dir.join("antigravity_state.pbtxt")
@@ -95,6 +100,10 @@ mod tests {
         assert_eq!(
             paths.summaries_db,
             PathBuf::from("/tmp/fake-home/.gemini/antigravity-cli/conversation_summaries.db")
+        );
+        assert_eq!(
+            paths.desktop_summaries_db(),
+            PathBuf::from("/tmp/fake-home/.gemini/antigravity/conversation_summaries.db")
         );
         assert_eq!(
             paths.annotations_dir,
