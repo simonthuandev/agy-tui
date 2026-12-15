@@ -1,13 +1,15 @@
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::ui::text_input::{pad_text, truncate_text};
 use crate::ui::{ACCENT, AMBER, BORDER_DIM, CYAN, GREEN, INK, MUTED};
+
+const PANE_PADDING: Padding = Padding::horizontal(1);
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Open chat / Import [D] from Desktop"),
@@ -17,7 +19,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+s", "Toggle [CLI] vs [All] conversations"),
     ("Alt+e", "Pick 1+ files/images to insert into agy"),
     ("Alt+p", "Preview clipboard image/files"),
-    ("Ctrl+h/l", "Switch focus (or Ctrl+← / Ctrl+→)"),
+    ("Alt+h/l", "Switch focus (or Alt+← / Alt+→)"),
     ("Alt+r", "Refresh conversations & Model Quotas"),
     ("q", "Quit agy-tui"),
 ];
@@ -97,7 +99,9 @@ fn render_welcome(frame: &mut Frame, inner: Rect) {
 /// Vẽ khung bên phải: Copy Mode (nếu đang bật), PTY `agy` live, hoặc màn hình Welcome.
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.copy_mode.is_some() {
-        let preview_inner_h = area.height.saturating_sub(2);
+        let preview_inner_h = area
+            .height
+            .saturating_sub(2 + PANE_PADDING.top + PANE_PADDING.bottom);
         let (off, max_off) = if let Some(ref mut cm) = app.copy_mode {
             cm.sync_viewport(preview_inner_h);
             cm.scroll_offset_from_bottom()
@@ -112,6 +116,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
+            .padding(PANE_PADDING)
             .border_style(Style::default().fg(border_color))
             .title_top(Line::from(Span::styled(
                 " COPY MODE · v/V/^v select · / search · y copy · q exit ",
@@ -149,6 +154,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
+        .padding(PANE_PADDING)
         .border_style(Style::default().fg(border_color));
 
     let scrollback_lines = app

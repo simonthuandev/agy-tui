@@ -47,7 +47,7 @@ use crate::ui::sidebar::{flatten_tree, SidebarRow};
 use crate::ui::text_input::TextInput;
 use crate::ui::{self, LayoutRects};
 
-const DEFAULT_SIDEBAR_WIDTH: u16 = 38;
+const DEFAULT_SIDEBAR_WIDTH: u16 = 44;
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const EVENT_TICK: Duration = Duration::from_millis(16);
 const STATUS_TTL: Duration = Duration::from_secs(4);
@@ -493,6 +493,23 @@ impl App {
         PathBuf::from("/")
     }
 
+    fn sanitize_raw_prompt_insert(text: &str) -> String {
+        text.replace(['\r', '\n'], " ")
+    }
+
+    fn inject_raw_text_to_pty(&mut self, text: &str) -> bool {
+        let Some(ref mut session) = self.pty_session else {
+            return false;
+        };
+        let clean = Self::sanitize_raw_prompt_insert(text);
+        if session.write_bytes(clean.as_bytes()).is_ok() {
+            self.focus = Focus::Agent;
+            true
+        } else {
+            false
+        }
+    }
+
     fn inject_text_to_pty(&mut self, text: &str) -> bool {
         let Some(ref mut session) = self.pty_session else {
             return false;
@@ -539,7 +556,7 @@ impl App {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("image");
-                        if self.inject_text_to_pty(&prompt_text) {
+                        if self.inject_raw_text_to_pty(&prompt_text) {
                             self.flash_status(format!("Inserted {name}"));
                         } else {
                             self.flash_status(format!(
@@ -572,7 +589,7 @@ impl App {
                 let prompt_text = clipboard::format_paths_for_prompt(&paths);
                 if prompt_text.is_empty() {
                     self.flash_status("No valid paths to insert");
-                } else if self.inject_text_to_pty(&prompt_text) {
+                } else if self.inject_raw_text_to_pty(&prompt_text) {
                     self.flash_status(format!("Inserted {count} path(s)"));
                 } else {
                     self.flash_status("Open a conversation first");
@@ -1196,7 +1213,7 @@ impl App {
                             let prompt_text = clipboard::format_paths_for_prompt(&paths);
                             if prompt_text.is_empty() {
                                 self.flash_status("No files selected");
-                            } else if self.inject_text_to_pty(&prompt_text) {
+                            } else if self.inject_raw_text_to_pty(&prompt_text) {
                                 self.flash_status(format!("Inserted {count} file(s)"));
                             } else {
                                 self.flash_status("Open a conversation first");
@@ -1489,8 +1506,9 @@ mod tests {
             assert!(rendered.contains("Context"), "missing Context in {w}x{h}");
             if w == 120 && h == 36 {
                 assert!(rendered.contains("Model Quotas"));
+                assert!(rendered.contains("e Exp"));
                 assert!(rendered.contains("Alt+v"));
-                assert!(rendered.contains("Ctrl+h/l"));
+                assert!(rendered.contains("Alt+h/l"));
                 assert!(rendered.contains("Alt+e"));
                 assert!(rendered.contains("Alt+p"));
             }
@@ -1704,5 +1722,40 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.clip_preview.is_none());
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn sanitize_and_inject_raw_text_avoids_bracketed_paste_wrapper() {
+        assert_eq!(
+            App::sanitize_raw_prompt_insert("/tmp/a.png\r\n/tmp/b.png "),
+            "/tmp/a.png  /tmp/b.png "
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        let session =
+            PtySession::spawn_command(Path::new("/bin/cat"), &[], Path::new("/tmp"), 6, 80)
+                .unwrap();
+        app.pty_session = Some(session);
+
+        assert!(app.inject_raw_text_to_pty("/tmp/clip-1.png "));
+        assert_eq!(app.focus, Focus::Agent);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_path = false;
+        while Instant::now() < deadline {
+            if let Some(ref sess) = app.pty_session {
+                let text = sess.screen_text();
+                if text.contains("/tmp/clip-1.png") {
+                    assert!(!text.contains("200~"));
+                    saw_path = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_path);
     }
 }

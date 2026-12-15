@@ -97,8 +97,8 @@ pub fn map_text_input_key(event: KeyEvent) -> Option<InputEdit> {
 
 /// Ánh xạ sự kiện bàn phím chuẩn, đảm bảo:
 /// - Chặn `KeyEventKind::Release` để không lặp chữ với `fcitx5-lotus` trên Kitty.
-/// - Chặn `Ctrl+l` trên toàn app để chuyển focus sang phải mà không làm clear screen.
-/// - Hỗ trợ `Alt+v` (phổ quát kể cả trong `tmux`) và `Alt+[` (terminal hỗ trợ CSI-u) cho Copy Mode.
+/// - Dùng toàn bộ tổ hợp `Alt` cho điều hướng và tiện ích toàn cục (`Alt+h/l`, `Alt+←/→`,
+///   `Alt+v/[`, `Alt+e`, `Alt+p`, `Alt+s`, `Alt+r`, `Alt+-/=`) để không đụng `Ctrl` trong `agy`.
 pub fn map_key_event(
     event: KeyEvent,
     focus: Focus,
@@ -112,22 +112,15 @@ pub fn map_key_event(
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
     let alt = event.modifiers.contains(KeyModifiers::ALT);
 
-    // 1. Phím toàn cục (ưu tiên cao nhất kể cả khi đang focus khung agy hoặc đang search)
-    if ctrl && !alt {
-        match event.code {
-            KeyCode::Char('h' | 'H') | KeyCode::Left => {
-                return KeyOutcome::Action(Action::FocusSidebar);
-            }
-            KeyCode::Char('l' | 'L') | KeyCode::Right => {
-                // Luôn nuốt `Ctrl+l` để terminal ngoài lẫn PTY không bị clear screen (`0x0C`).
-                return KeyOutcome::Action(Action::FocusAgent);
-            }
-            _ => {}
-        }
-    }
-
+    // 1. Phím toàn cục `Alt+...` (ưu tiên cao nhất kể cả khi đang focus khung agy hoặc đang search)
     if alt && !ctrl {
         match event.code {
+            KeyCode::Char('h' | 'H') | KeyCode::Left => {
+                return KeyOutcome::Action(Action::FocusSidebar)
+            }
+            KeyCode::Char('l' | 'L') | KeyCode::Right => {
+                return KeyOutcome::Action(Action::FocusAgent)
+            }
             KeyCode::Char('v' | 'V' | '[') => return KeyOutcome::Action(Action::ToggleCopyMode),
             KeyCode::Char('e' | 'E') => return KeyOutcome::Action(Action::PickFiles),
             KeyCode::Char('p' | 'P') => return KeyOutcome::Action(Action::PreviewClipboard),
@@ -210,32 +203,49 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_l_focuses_agent_and_never_forwards_clear_screen() {
-        let ctrl_l = key(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    fn alt_h_l_and_arrows_switch_focus_globally() {
+        let alt_l = key(KeyCode::Char('l'), KeyModifiers::ALT);
         assert_eq!(
-            map_key_event(ctrl_l, Focus::Sidebar, false, true),
+            map_key_event(alt_l, Focus::Sidebar, false, true),
             KeyOutcome::Action(Action::FocusAgent)
         );
         assert_eq!(
-            map_key_event(ctrl_l, Focus::Agent, false, true),
+            map_key_event(alt_l, Focus::Agent, false, true),
             KeyOutcome::Action(Action::FocusAgent)
         );
         assert_eq!(
-            map_key_event(ctrl_l, Focus::Sidebar, true, true),
-            KeyOutcome::Action(Action::FocusAgent)
-        );
-
-        let ctrl_right = key(KeyCode::Right, KeyModifiers::CONTROL);
-        assert_eq!(
-            map_key_event(ctrl_right, Focus::Sidebar, false, true),
+            map_key_event(alt_l, Focus::Sidebar, true, true),
             KeyOutcome::Action(Action::FocusAgent)
         );
 
-        let ctrl_h = key(KeyCode::Char('h'), KeyModifiers::CONTROL);
+        let alt_right = key(KeyCode::Right, KeyModifiers::ALT);
         assert_eq!(
-            map_key_event(ctrl_h, Focus::Agent, false, true),
+            map_key_event(alt_right, Focus::Sidebar, false, true),
+            KeyOutcome::Action(Action::FocusAgent)
+        );
+
+        let alt_h = key(KeyCode::Char('h'), KeyModifiers::ALT);
+        assert_eq!(
+            map_key_event(alt_h, Focus::Agent, false, true),
             KeyOutcome::Action(Action::FocusSidebar)
         );
+        let alt_left = key(KeyCode::Left, KeyModifiers::ALT);
+        assert_eq!(
+            map_key_event(alt_left, Focus::Agent, false, true),
+            KeyOutcome::Action(Action::FocusSidebar)
+        );
+
+        // Ctrl+l và Ctrl+Left/Right khi ở khung Agent phải đi thẳng vào PTY
+        for ctrl_ev in [
+            key(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            key(KeyCode::Left, KeyModifiers::CONTROL),
+            key(KeyCode::Right, KeyModifiers::CONTROL),
+        ] {
+            assert!(matches!(
+                map_key_event(ctrl_ev, Focus::Agent, false, true),
+                KeyOutcome::ForwardToPty(_)
+            ));
+        }
     }
 
     #[test]
