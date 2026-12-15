@@ -75,7 +75,7 @@ Tải file `agy-tui-<tag>-<arch>-unknown-linux-musl.tar.gz` và `SHA256SUMS.txt`
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf agy-tui-*.tar.gz
-install -Dm755 agy-tui ~/.local/bin/agy-tui
+install -Dm755 agy-tui-*/agy-tui ~/.local/bin/agy-tui
 ```
 
 Đảm bảo thư mục `~/.local/bin` đã có trong biến môi trường `$PATH`.

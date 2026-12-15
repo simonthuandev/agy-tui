@@ -75,7 +75,7 @@ Download the matching `agy-tui-<tag>-<arch>-unknown-linux-musl.tar.gz` and `SHA2
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf agy-tui-*.tar.gz
-install -Dm755 agy-tui ~/.local/bin/agy-tui
+install -Dm755 agy-tui-*/agy-tui ~/.local/bin/agy-tui
 ```
 
 Ensure `~/.local/bin` is in your `$PATH`.
