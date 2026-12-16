@@ -112,8 +112,8 @@ fn context_bar_line(app: &App, cols: usize) -> Line<'static> {
     let cached = ctx.bar_cached_tokens.min(ctx.used_tokens);
     let uncached = ctx.used_tokens.saturating_sub(cached);
 
-    let mut total_used_cells = ((ctx.used_tokens as f64 / limit as f64) * width as f64)
-        .round() as usize;
+    let mut total_used_cells =
+        ((ctx.used_tokens as f64 / limit as f64) * width as f64).round() as usize;
     if ctx.used_tokens > 0 && total_used_cells == 0 {
         total_used_cells = 1;
     }

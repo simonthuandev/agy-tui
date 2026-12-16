@@ -30,15 +30,16 @@ use crate::data::conversations::{
     ConversationItem, ConversationStore, ListScope, ProjectGroup,
 };
 use crate::data::export::export_conversation;
-use crate::data::{file_fingerprint, is_valid_id, now_ms};
 use crate::data::quota::{
     fetch_agy_quota, resolve_agy_executable, QuotaData, QUOTA_REFRESH_INTERVAL_MS,
 };
+use crate::data::{file_fingerprint, is_valid_id, now_ms};
 use crate::keymap::{
     apply_input_edit, map_key_event, map_text_input_key, Action, Focus, InputEdit, KeyOutcome,
 };
 use crate::pty::importer::{DesktopImporter, ImportStepAction};
 use crate::pty::session::PtySession;
+use crate::pty::terminal::format_passthrough_for_terminal;
 use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
 use crate::system::clipboard::{self, ClipboardContent};
 use crate::system::portal::{self, PortalOutcome};
@@ -103,6 +104,7 @@ pub struct App {
     picking_files: bool,
     loading_clipboard: bool,
     pending_osc52: Option<String>,
+    pending_passthrough: Vec<Vec<u8>>,
     pub modal: Option<ModalState>,
     pub importing_desktop_id: Option<String>,
     pub tracking_new_session: bool,
@@ -156,6 +158,7 @@ impl App {
             picking_files: false,
             loading_clipboard: false,
             pending_osc52: None,
+            pending_passthrough: Vec::new(),
             modal: None,
             importing_desktop_id: None,
             tracking_new_session: false,
@@ -281,9 +284,7 @@ impl App {
             (None, false)
         };
 
-        if self.active_conv_id.is_none()
-            && self.tracking_new_session
-            && self.pty_session.is_some()
+        if self.active_conv_id.is_none() && self.tracking_new_session && self.pty_session.is_some()
         {
             let mut summary = self.context_engine.read(None, None);
             if let Some(ref snap) = live_snap {
@@ -339,6 +340,7 @@ impl App {
 
     pub fn close_pty_session(&mut self) {
         if let Some(ref mut session) = self.pty_session {
+            self.pending_passthrough.extend(session.take_passthrough());
             session.shutdown();
         }
         self.pty_session = None;
@@ -1331,6 +1333,10 @@ impl App {
             if session.take_dirty() {
                 changed = true;
             }
+            let passthrough = session.take_passthrough();
+            if !passthrough.is_empty() {
+                self.pending_passthrough.extend(passthrough);
+            }
         }
 
         // Chạy state machine import Desktop [D]
@@ -1453,6 +1459,10 @@ impl App {
         self.pending_osc52.take()
     }
 
+    pub fn take_pending_passthrough(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_passthrough)
+    }
+
     pub fn shutdown(&mut self) {
         self.close_pty_session();
     }
@@ -1534,6 +1544,16 @@ pub fn run_tui(paths: AppPaths) -> Result<()> {
         if let Some(osc) = app.take_pending_osc52() {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(osc.as_bytes());
+            let _ = stdout.flush();
+        }
+        let passthrough = app.take_pending_passthrough();
+        if !passthrough.is_empty() {
+            let in_tmux = env::var_os("TMUX").is_some();
+            let mut stdout = io::stdout();
+            for seq in passthrough {
+                let framed = format_passthrough_for_terminal(&seq, in_tmux);
+                let _ = stdout.write_all(&framed);
+            }
             let _ = stdout.flush();
         }
 
@@ -1910,12 +1930,27 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let rendered = buffer_to_string(terminal.backend().buffer());
-        assert!(rendered.contains("Orchestrator (Neon)"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("Orchestrator (Neon)"),
+            "rendered:\n{rendered}"
+        );
         assert!(rendered.contains("513.6k / 512k"), "rendered:\n{rendered}");
-        assert!(rendered.contains("Plan 513.6k (Neon)"), "rendered:\n{rendered}");
-        assert!(rendered.contains("Exec 455.0k (Hyd)"), "rendered:\n{rendered}");
-        assert!(rendered.contains("Cache 99% (451k)"), "rendered:\n{rendered}");
-        assert!(rendered.contains("Last +3.0k / 1.3k"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("Plan 513.6k (Neon)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Exec 455.0k (Hyd)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Cache 99% (451k)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Last +3.0k / 1.3k"),
+            "rendered:\n{rendered}"
+        );
     }
 
     #[test]
@@ -1993,5 +2028,38 @@ mod tests {
             .status_msg
             .as_ref()
             .is_some_and(|(m, _)| m.contains("No active session")));
+    }
+
+    #[test]
+    fn forwards_notification_sequences_from_pty_through_app_tick() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        let session = PtySession::spawn_command(
+            Path::new("/bin/sh"),
+            &["-c", "printf '\\033]9;Test Toast\\007\\007'"],
+            Path::new("/tmp"),
+            10,
+            40,
+        )
+        .unwrap();
+        app.pty_session = Some(session);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut captured = Vec::new();
+        while Instant::now() < deadline {
+            app.tick();
+            captured.extend(app.take_pending_passthrough());
+            if captured.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            captured,
+            vec![b"\x1b]9;Test Toast\x07".to_vec(), b"\x07".to_vec()]
+        );
     }
 }

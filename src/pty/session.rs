@@ -259,6 +259,13 @@ impl PtySession {
             .unwrap_or_default()
     }
 
+    pub fn take_passthrough(&self) -> Vec<Vec<u8>> {
+        self.terminal
+            .lock()
+            .map(|mut vt| vt.take_passthrough())
+            .unwrap_or_default()
+    }
+
     pub fn statusline_path(&self) -> Option<&Path> {
         self.statusline_path.as_deref()
     }

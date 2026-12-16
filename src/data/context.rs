@@ -639,9 +639,11 @@ pub fn read_database_meta(db_path: &Path) -> DatabaseMeta {
         };
     };
 
-use std::collections::HashSet;
+    use std::collections::HashSet;
 
-    let mut tbl_stmt_opt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").ok();
+    let mut tbl_stmt_opt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .ok();
     let tables: HashSet<String> = match tbl_stmt_opt.as_mut() {
         Some(tbl_stmt) => tbl_stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -1017,7 +1019,8 @@ pub fn summarize_steps(
         .or_else(|| (!selected.is_empty()).then_some(selected))
         .unwrap_or("");
     let meta_is_orchestrator = meta_model_raw.to_ascii_lowercase().contains("orchestrator");
-    let is_orchestrator = (last_planner.is_some() && last_executor.is_some()) || meta_is_orchestrator;
+    let is_orchestrator =
+        (last_planner.is_some() && last_executor.is_some()) || meta_is_orchestrator;
 
     let mut planner_tokens = 0u64;
     let mut executor_tokens = 0u64;
@@ -1027,7 +1030,9 @@ pub fn summarize_steps(
     let used_tokens = if let Some((ref p_slug, p_prompt, p_out, _)) = last_planner {
         if let Some((ref e_slug, e_prompt, e_out, _)) = last_executor {
             let exec_delta = match (first_exec_after_planner, last_exec_after_planner) {
-                (Some(first_p), Some((last_p, last_o))) => (last_p + last_o).saturating_sub(first_p),
+                (Some(first_p), Some((last_p, last_o))) => {
+                    (last_p + last_o).saturating_sub(first_p)
+                }
                 _ => 0,
             };
             planner_tokens = p_prompt + p_out + exec_delta;
@@ -1526,7 +1531,14 @@ mod tests {
         fs::write(&path, raw).unwrap();
 
         let snap = read_statusline_snapshot(&path).unwrap();
-        let mut summary = summarize_steps(&[], Some("11111111-1111-1111-1111-111111111111"), true, &DatabaseMeta::default(), "", 0);
+        let mut summary = summarize_steps(
+            &[],
+            Some("11111111-1111-1111-1111-111111111111"),
+            true,
+            &DatabaseMeta::default(),
+            "",
+            0,
+        );
         assert_eq!(summary.context_limit, 512_000);
         summary.apply_statusline(&snap);
 
