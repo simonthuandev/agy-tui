@@ -110,6 +110,7 @@ agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên term
 | --- | --- |
 | `Alt+h` / `Alt+←` | Chuyển focus sang Sidebar trái |
 | `Alt+l` / `Alt+→` | Chuyển focus sang khung Agent phải |
+| `Alt+x` | Đóng phiên chat đang mở về màn Welcome (bật lại preview Context trên Sidebar) |
 | `Alt+v` / `Alt+[` | Bật/tắt Vim Copy Mode tích hợp |
 | `Alt+e` | Mở portal chọn một hoặc nhiều tệp/ảnh chèn đường dẫn vào `agy` |
 | `Alt+p` | Xem trước ảnh hoặc tệp đang có trong clipboard |

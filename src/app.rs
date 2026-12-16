@@ -420,6 +420,14 @@ impl App {
         }
     }
 
+    fn open_or_focus_cli_session(&mut self, conv_id: &str, project_dir: Option<&Path>) {
+        if self.pty_session.is_some() && self.active_conv_id.as_deref() == Some(conv_id) {
+            self.focus = Focus::Agent;
+        } else {
+            self.open_cli_session(conv_id, project_dir);
+        }
+    }
+
     fn activate_selected(&mut self) {
         let Some(row) = self.rows.get(self.selected_idx).cloned() else {
             return;
@@ -436,12 +444,12 @@ impl App {
             SidebarRow::Conversation { item, .. } => {
                 if item.is_desktop {
                     if let Some(clone_id) = self.store.find_cli_clone_for_desktop(&item.id) {
-                        self.open_cli_session(&clone_id, item.project_dir.as_deref());
+                        self.open_or_focus_cli_session(&clone_id, item.project_dir.as_deref());
                     } else {
                         self.modal = Some(ModalState::ImportConfirm { item });
                     }
                 } else {
-                    self.open_cli_session(&item.id, item.project_dir.as_deref());
+                    self.open_or_focus_cli_session(&item.id, item.project_dir.as_deref());
                 }
             }
         }
@@ -814,7 +822,10 @@ impl App {
             if let KeyOutcome::Action(act) =
                 map_key_event(key_event, self.focus, false, self.pty_session.is_some())
             {
-                if matches!(act, Action::FocusSidebar | Action::ToggleCopyMode) {
+                if matches!(
+                    act,
+                    Action::FocusSidebar | Action::ToggleCopyMode | Action::CloseSession
+                ) {
                     self.handle_action(act);
                     return;
                 }
@@ -866,6 +877,17 @@ impl App {
         match action {
             Action::FocusSidebar => self.focus = Focus::Sidebar,
             Action::FocusAgent => self.focus = Focus::Agent,
+            Action::CloseSession => {
+                if self.pty_session.is_some() {
+                    self.close_pty_session();
+                    self.focus = Focus::Sidebar;
+                    self.store.invalidate();
+                    self.refresh_data();
+                    self.flash_status("Session closed");
+                } else {
+                    self.flash_status("No active session");
+                }
+            }
             Action::ToggleCopyMode => {
                 if self.copy_mode.is_some() {
                     self.copy_mode = None;
@@ -1894,5 +1916,82 @@ mod tests {
         assert!(rendered.contains("Exec 455.0k (Hyd)"), "rendered:\n{rendered}");
         assert!(rendered.contains("Cache 99% (451k)"), "rendered:\n{rendered}");
         assert!(rendered.contains("Last +3.0k / 1.3k"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn alt_x_closes_session_back_to_welcome_and_enter_on_active_keeps_pty() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        fs::create_dir_all(&paths.cli_dir).unwrap();
+        let cid = "44444444-4444-4444-4444-444444444444";
+
+        let conn = Connection::open(&paths.summaries_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                app_data_dir TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Active Safe', '', 2, '2026-12-16T12:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+            params![cid],
+        )
+        .unwrap();
+
+        let logs = paths.transcript_logs_dir(&paths.cli_dir, cid);
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":5000,\"cache_read_tokens\":10000,\"output_tokens\":200}\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(paths, false);
+        let session =
+            PtySession::spawn_command(Path::new("/bin/sleep"), &["5"], Path::new("/tmp"), 10, 40)
+                .unwrap();
+        let initial_started_ms = session.started_ms();
+        app.pty_session = Some(session);
+        app.active_conv_id = Some(cid.to_string());
+        app.selected_idx = 1;
+        app.focus = Focus::Sidebar;
+        app.refresh_context();
+
+        // Enter vào đúng đoạn chat đang mở -> chỉ đổi focus sang Agent, không reload PTY
+        app.handle_action(Action::ActivateSelected);
+        assert_eq!(app.focus, Focus::Agent);
+        assert_eq!(
+            app.pty_session.as_ref().map(PtySession::started_ms),
+            Some(initial_started_ms)
+        );
+
+        // Alt+x đóng phiên về Welcome + trả focus Sidebar + khôi phục preview Context
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.pty_session.is_none());
+        assert!(app.active_conv_id.is_none());
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.context.available);
+        assert_eq!(app.context.used_tokens, 15_200);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Session closed")));
+
+        // Bấm Alt+x lần nữa khi đã ở Welcome -> báo nhắc nhẹ
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("No active session")));
     }
 }

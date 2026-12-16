@@ -125,6 +125,7 @@ OPTIONS:
 
 KEYBINDINGS:
     Alt+h/l, Alt+←/→    Switch focus between Sidebar and Agent pane
+    Alt+x               Close active chat (return to Welcome)
     Alt+v, Alt+[        Enter built-in Vim Copy Mode (scrollback + yank)
     Alt+e               Pick one or more files/images via desktop portal
     Alt+p               Preview clipboard image/files before inserting
@@ -199,5 +200,6 @@ mod tests {
         assert!(txt.contains("--version"));
         assert!(txt.contains("--check-data"));
         assert!(txt.contains("Alt+h/l"));
+        assert!(txt.contains("Alt+x"));
     }
 }
