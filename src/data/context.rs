@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str;
@@ -8,29 +8,9 @@ use serde_json::Value;
 
 use crate::config::AppPaths;
 use crate::data::protobuf::{field_bytes, proto_fields};
-use crate::data::{file_fingerprint, file_mtime_ms, is_valid_id, now_ms, open_sqlite_readonly};
+use crate::data::{file_fingerprint, file_mtime_ms, is_valid_id, open_sqlite_readonly};
 
 const FALLBACK_LIMIT: u64 = 512_000;
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct BucketStat {
-    pub tokens: u64,
-    pub pct: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ContextBuckets {
-    pub messages: BucketStat,
-    pub replies: BucketStat,
-    pub tools: BucketStat,
-    pub system: BucketStat,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolUsage {
-    pub name: String,
-    pub tokens: u64,
-}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 #[allow(dead_code)]
@@ -47,12 +27,65 @@ pub struct ContextSummary {
     pub free_tokens: u64,
     pub cache_hit_rate: f64,
     pub cache_read_tokens: u64,
+    pub bar_cached_tokens: u64,
     pub compaction_count: u64,
-    pub compaction_saved_tokens: u64,
-    pub buckets: ContextBuckets,
-    pub top_tools: Vec<ToolUsage>,
-    pub skills_count: usize,
-    pub mcp_count: usize,
+    pub is_orchestrator: bool,
+    pub planner_tokens: u64,
+    pub planner_short: String,
+    pub executor_tokens: u64,
+    pub executor_short: String,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub agent_state: Option<String>,
+}
+
+/// Dữ liệu live được `agy` đẩy qua hook `statusLine` (`stdin` JSON).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusLineModel {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusLineCurrentUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub prompt_tokens: u64,
+    #[serde(alias = "cache_read_input_tokens")]
+    pub cache_read_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusLineContextWindow {
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub context_window_size: u64,
+    pub used_percentage: f64,
+    pub remaining_percentage: f64,
+    pub current_usage: Option<StatusLineCurrentUsage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusLineSnapshot {
+    pub conversation_id: String,
+    pub session_id: String,
+    pub agent_state: String,
+    pub model: Option<StatusLineModel>,
+    pub context_window: Option<StatusLineContextWindow>,
+}
+
+pub fn read_statusline_snapshot(path: &Path) -> Option<StatusLineSnapshot> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<StatusLineSnapshot>(trimmed).ok()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,6 +324,9 @@ pub fn model_label(model: &str) -> String {
     if model.is_empty() {
         return "Default model".to_string();
     }
+    if model.contains("Orchestrator") {
+        return model.to_string();
+    }
     if model == "gemini-pro-orchestrator" {
         return "Orchestrator (Carbon)".to_string();
     }
@@ -362,6 +398,113 @@ pub fn compact_tokens(value: u64, precise: bool) -> String {
         "{}k",
         trim_decimal_one(thousands, precise || thousands < 99.95)
     )
+}
+
+fn is_executor_model(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.contains("orchestrator")
+        && (slug.contains("hydrogen") || slug.contains("flash"))
+}
+
+fn is_planner_model(slug: &str) -> bool {
+    !slug.is_empty() && !is_executor_model(slug)
+}
+
+/// Rút gọn tên dòng model cho phần tóm tắt `Plan / Exec`.
+pub fn short_model_tag(slug: &str) -> String {
+    let lower = slug.to_ascii_lowercase();
+    if lower.contains("neon") {
+        return "Neon".to_string();
+    }
+    if lower.contains("carbon") {
+        return "Carbon".to_string();
+    }
+    if lower.contains("argon") {
+        return "Argon".to_string();
+    }
+    if lower.contains("hydrogen") {
+        return "Hyd".to_string();
+    }
+    if lower.contains("flash") {
+        return "Flash".to_string();
+    }
+    if lower.contains("opus") {
+        return "Opus".to_string();
+    }
+    if lower.contains("sonnet") {
+        return "Sonnet".to_string();
+    }
+    if lower.contains("haiku") {
+        return "Haiku".to_string();
+    }
+    for part in lower.split('-') {
+        if !part.is_empty()
+            && !matches!(part, "gemini" | "claude" | "gpt" | "pro")
+            && !part.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                return format!("{}{}", first.to_uppercase(), chars.as_str());
+            }
+        }
+    }
+    model_label(slug)
+}
+
+impl ContextSummary {
+    /// Hợp nhất telemetry live từ hook `statusLine` vào tóm tắt Context.
+    pub fn apply_statusline(&mut self, snap: &StatusLineSnapshot) {
+        if !snap.agent_state.is_empty() {
+            self.agent_state = Some(snap.agent_state.clone());
+        }
+        if let Some(ref m) = snap.model {
+            let name = if !m.display_name.is_empty() {
+                m.display_name.as_str()
+            } else {
+                m.id.as_str()
+            };
+            if !name.is_empty() {
+                self.model_label = model_label(name);
+                if self.model.is_empty() {
+                    self.model = model_slug(name);
+                }
+                if name.to_ascii_lowercase().contains("orchestrator") {
+                    self.is_orchestrator = true;
+                }
+            }
+        }
+
+        if self.used_tokens == 0 {
+            if let Some(ref cw) = snap.context_window {
+                if let Some(ref cu) = cw.current_usage {
+                    let prompt = if cu.prompt_tokens > 0 {
+                        cu.prompt_tokens
+                    } else {
+                        cu.input_tokens + cu.cache_read_tokens + cu.cache_creation_input_tokens
+                    };
+                    let live_total = prompt + cu.output_tokens;
+                    if live_total > 0 {
+                        let limit = if self.context_limit > 0 {
+                            self.context_limit
+                        } else {
+                            FALLBACK_LIMIT
+                        };
+                        self.used_tokens = live_total;
+                        self.context_limit = limit;
+                        self.used_pct = ratio(live_total, limit);
+                        self.free_tokens = limit.saturating_sub(live_total);
+                        self.cache_read_tokens = cu.cache_read_tokens;
+                        self.cache_hit_rate = ratio(cu.cache_read_tokens, prompt);
+                        self.bar_cached_tokens = cu.cache_read_tokens.min(live_total);
+                        self.last_input_tokens = prompt.saturating_sub(cu.cache_read_tokens);
+                        self.last_output_tokens = cu.output_tokens;
+                        self.available = true;
+                        self.is_empty = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_known_model_prefix(name: &str) -> bool {
@@ -496,18 +639,22 @@ pub fn read_database_meta(db_path: &Path) -> DatabaseMeta {
         };
     };
 
-    let Ok(mut tbl_stmt) = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-    else {
-        return DatabaseMeta {
-            retry: true,
-            ..Default::default()
-        };
+use std::collections::HashSet;
+
+    let mut tbl_stmt_opt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").ok();
+    let tables: HashSet<String> = match tbl_stmt_opt.as_mut() {
+        Some(tbl_stmt) => tbl_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .ok()
+            .map(|iter| iter.flatten().collect())
+            .unwrap_or_default(),
+        None => {
+            return DatabaseMeta {
+                retry: true,
+                ..Default::default()
+            };
+        }
     };
-    let tables: HashSet<String> = tbl_stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .ok()
-        .map(|iter| iter.flatten().collect())
-        .unwrap_or_default();
 
     let mut models: Vec<String> = Vec::new();
     let mut gen_limit: u64 = 0;
@@ -680,40 +827,6 @@ pub fn read_database_steps(db_path: &Path) -> Vec<StepRecord> {
     mapped
 }
 
-fn estimate_text(text: &str) -> u64 {
-    let total_chars = text.chars().count();
-    if total_chars == 0 {
-        return 0;
-    }
-    let mut sample_len = 0usize;
-    let mut punctuation = 0usize;
-    for ch in text.chars().take(2000) {
-        sample_len += 1;
-        if matches!(ch, '{' | '}' | '[' | ']' | ':' | '"' | '<' | '>' | '\\') {
-            punctuation += 1;
-        }
-    }
-    let divisor = if sample_len > 0 && (punctuation as f64 / sample_len as f64) > 0.08 {
-        3.45
-    } else {
-        3.85
-    };
-    (total_chars as f64 / divisor).ceil() as u64
-}
-
-fn estimate_step(step: &StepRecord) -> u64 {
-    if let Some(est) = step.estimated_tokens.filter(|&v| v > 0) {
-        return est;
-    }
-    let content_est = step.content.as_deref().map(estimate_text).unwrap_or(0);
-    let media_tokens = step
-        .media
-        .as_ref()
-        .map(|m| m.len() as u64 * 258)
-        .unwrap_or(0);
-    6 + content_est + media_tokens
-}
-
 pub fn parse_jsonl_steps(text: &str) -> Vec<StepRecord> {
     let mut steps = Vec::new();
     for line in text.lines() {
@@ -811,13 +924,6 @@ fn ratio(part: u64, total: u64) -> f64 {
     }
 }
 
-fn is_tool_result_type(step_type: &str) -> bool {
-    matches!(
-        step_type,
-        "GENERIC" | "TOOL_RESULT" | "TOOL_OUTPUT" | "TOOL_RESPONSE"
-    )
-}
-
 pub fn summarize_steps(
     steps: &[StepRecord],
     id: Option<&str>,
@@ -825,205 +931,143 @@ pub fn summarize_steps(
     database: &DatabaseMeta,
     selected: &str,
     updated_at_ms: i64,
-    counts: (usize, usize),
 ) -> ContextSummary {
-    let mut totals = Totals::default();
-    let mut tool_tokens: HashMap<String, u64> = HashMap::new();
-    let mut pending_calls: Vec<Option<String>> = Vec::new();
-    let mut first_prompt: u64 = 0;
-    let mut fixed_system: u64 = 0;
-    let mut latest: Option<&StepRecord> = None;
-    let mut pending_checkpoint: Option<u64> = None;
+    let mut last_prompt_by_model: HashMap<String, u64> = HashMap::new();
+    let mut last_planner: Option<(String, u64, u64, u64)> = None;
+    let mut last_executor: Option<(String, u64, u64, u64)> = None;
+    let mut first_exec_after_planner: Option<u64> = None;
+    let mut last_exec_after_planner: Option<(u64, u64)> = None;
+    let mut latest_any: Option<(String, u64, u64, u64)> = None;
+    let mut latest_step: Option<&StepRecord> = None;
+    let mut pending_checkpoint = false;
+    let mut pre_planner_est: u64 = 0;
     let mut compaction_count: u64 = 0;
-    let mut compaction_saved_tokens: u64 = 0;
-
-    let add_tool = |totals: &mut Totals,
-                    tool_tokens: &mut HashMap<String, u64>,
-                    name: Option<&str>,
-                    count: u64| {
-        totals.tools += count;
-        if let Some(n) = name.filter(|s| !s.is_empty()) {
-            if count > 0 {
-                *tool_tokens.entry(n.to_string()).or_insert(0) += count;
-            }
-        }
-    };
-
-    let reconcile = |target: u64,
-                     fixed_system: u64,
-                     totals: &mut Totals,
-                     tool_tokens: &mut HashMap<String, u64>| {
-        let current = totals.sum();
-        if current <= target {
-            totals.system += target - current;
-            return;
-        }
-        let reserve = totals.system.min(fixed_system).min(target);
-        totals.system -= reserve;
-        let budget = target - reserve;
-        let denom = current - reserve;
-        for val in [
-            &mut totals.messages,
-            &mut totals.replies,
-            &mut totals.tools,
-            &mut totals.system,
-        ] {
-            *val = (*val * budget).checked_div(denom).unwrap_or(0);
-        }
-        let assigned = totals.sum();
-        let old_tools: u64 = tool_tokens.values().sum();
-        if old_tools > totals.tools {
-            for val in tool_tokens.values_mut() {
-                *val = (*val * totals.tools).checked_div(old_tools).unwrap_or(0);
-            }
-        }
-        totals.system += reserve + budget.saturating_sub(assigned);
-    };
-
-    let reset_window = |summary_tokens: u64,
-                        first_prompt: u64,
-                        fixed_system: u64,
-                        totals: &mut Totals,
-                        tool_tokens: &mut HashMap<String, u64>,
-                        pending_calls: &mut Vec<Option<String>>| {
-        *totals = Totals::default();
-        totals.system = (if first_prompt > 0 {
-            fixed_system
-        } else {
-            10_000
-        }) + summary_tokens;
-        tool_tokens.clear();
-        pending_calls.clear();
-    };
 
     for step in steps {
         if step.step_type == "CHECKPOINT" {
-            let summary = step
-                .output_tokens
-                .filter(|&v| v > 0)
-                .unwrap_or_else(|| estimate_step(step));
-            if let Some(prev_cp) = pending_checkpoint {
-                compaction_saved_tokens += prev_cp.saturating_sub(totals.sum());
-            }
-            let cp_prompt = step.prompt_tokens();
-            pending_checkpoint = Some(if cp_prompt > 0 {
-                cp_prompt
-            } else {
-                totals.sum()
-            });
             compaction_count += 1;
-            reset_window(
-                summary,
-                first_prompt,
-                fixed_system,
-                &mut totals,
-                &mut tool_tokens,
-                &mut pending_calls,
-            );
+            last_prompt_by_model.clear();
+            last_planner = None;
+            last_executor = None;
+            first_exec_after_planner = None;
+            last_exec_after_planner = None;
+            latest_any = None;
+            latest_step = None;
+            pre_planner_est = 0;
+            pending_checkpoint = true;
             continue;
         }
 
         if step.step_type == "PLANNER_RESPONSE" {
-            let input = step.prompt_tokens();
-            if input == 0 {
+            let prompt = step.prompt_tokens();
+            if prompt == 0 {
                 continue;
             }
-            if first_prompt == 0 {
-                first_prompt = input;
-                let cap = (input as f64 * 0.85).floor() as u64;
-                if totals.sum() > cap {
-                    reconcile(cap, fixed_system, &mut totals, &mut tool_tokens);
-                }
-                fixed_system = input.saturating_sub(totals.sum());
-            }
-            if let Some(prev_cp) = pending_checkpoint.take() {
-                compaction_saved_tokens += prev_cp.saturating_sub(input);
-            } else if let Some(prev) = latest {
-                let prev_input = prev.prompt_tokens();
-                let threshold = 5000_f64.max(prev_input as f64 * 0.12);
-                if prev_input > input && ((prev_input - input) as f64) > threshold {
-                    compaction_count += 1;
-                    compaction_saved_tokens += prev_input - input;
-                    reset_window(
-                        0,
-                        first_prompt,
-                        fixed_system,
-                        &mut totals,
-                        &mut tool_tokens,
-                        &mut pending_calls,
-                    );
-                }
-            }
-            reconcile(input, fixed_system, &mut totals, &mut tool_tokens);
-            latest = Some(step);
+            let out = step.output_tokens.unwrap_or(0);
+            let cache = step.cache_read_tokens.unwrap_or(0);
+            let slug = step.model.as_deref().map(model_slug).unwrap_or_default();
 
-            let tool_calls = step.tool_calls.as_deref().unwrap_or(&[]);
-            pending_calls = tool_calls
-                .iter()
-                .map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            let weights: Vec<u64> = tool_calls
-                .iter()
-                .map(|c| {
-                    serde_json::to_string(c)
-                        .map(|s| estimate_text(&s))
-                        .unwrap_or(0)
-                })
-                .collect();
-            let total_weight: u64 = weights.iter().sum::<u64>()
-                + step.content.as_deref().map(estimate_text).unwrap_or(0)
-                + step.thinking.as_deref().map(estimate_text).unwrap_or(0);
-            let output = step.output_tokens.unwrap_or(0);
-            let mut tool_output: u64 = 0;
-            for (idx, weight) in weights.iter().enumerate() {
-                let allocation = if *weight > 0 && total_weight > 0 {
-                    output * weight / total_weight
-                } else {
-                    0
-                };
-                let call_name = pending_calls.get(idx).and_then(|o| o.as_deref());
-                add_tool(&mut totals, &mut tool_tokens, call_name, allocation);
-                tool_output += allocation;
+            // Chỉ coi là auto-compact ngầm khi CÙNG một model tụt sâu (>12% và >5k),
+            // tránh nhận nhầm lúc Orchestrator chuyển qua lại Neon <-> Hydrogen.
+            if !pending_checkpoint {
+                if let Some(&prev_prompt) = last_prompt_by_model.get(&slug) {
+                    let threshold = 5000_f64.max(prev_prompt as f64 * 0.12);
+                    if prev_prompt > prompt && ((prev_prompt - prompt) as f64) > threshold {
+                        compaction_count += 1;
+                        last_prompt_by_model.clear();
+                        last_planner = None;
+                        last_executor = None;
+                        first_exec_after_planner = None;
+                        last_exec_after_planner = None;
+                    }
+                }
             }
-            totals.replies += output.saturating_sub(tool_output);
+
+            pending_checkpoint = false;
+            last_prompt_by_model.insert(slug.clone(), prompt);
+            latest_any = Some((slug.clone(), prompt, out, cache));
+            latest_step = Some(step);
+            pre_planner_est = 0;
+
+            if is_planner_model(&slug) {
+                last_planner = Some((slug, prompt, out, cache));
+                first_exec_after_planner = None;
+                last_exec_after_planner = None;
+            } else if is_executor_model(&slug) {
+                last_executor = Some((slug, prompt, out, cache));
+                if last_planner.is_some() {
+                    if first_exec_after_planner.is_none() {
+                        first_exec_after_planner = Some(prompt);
+                    }
+                    last_exec_after_planner = Some((prompt, out));
+                }
+            }
             continue;
         }
 
-        let estimate = estimate_step(step);
-        if step.step_type == "USER_INPUT" {
-            totals.messages += estimate;
-        } else if step.source.as_deref() == Some("SYSTEM") || step.step_type == "SYSTEM_MESSAGE" {
-            totals.system += estimate;
-        } else if is_tool_result_type(&step.step_type) {
-            let pending_tool = if !pending_calls.is_empty() {
-                pending_calls.remove(0)
-            } else {
-                None
-            };
-            let tool_name = step.tool_name.as_deref().or(pending_tool.as_deref());
-            add_tool(&mut totals, &mut tool_tokens, tool_name, estimate);
-        } else {
-            totals.system += estimate;
+        if latest_any.is_none() {
+            pre_planner_est += step.estimated_tokens.unwrap_or(0);
         }
     }
 
-    if let Some(prev_cp) = pending_checkpoint {
-        compaction_saved_tokens += prev_cp.saturating_sub(totals.sum());
-    }
-    if first_prompt == 0 && !steps.is_empty() && compaction_count == 0 && totals.sum() > 0 {
-        totals.system += 10_000;
-    }
+    let meta_model_raw = database
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!selected.is_empty()).then_some(selected))
+        .unwrap_or("");
+    let meta_is_orchestrator = meta_model_raw.to_ascii_lowercase().contains("orchestrator");
+    let is_orchestrator = (last_planner.is_some() && last_executor.is_some()) || meta_is_orchestrator;
 
-    let cache_read_tokens = if pending_checkpoint.is_none() {
-        latest.and_then(|l| l.cache_read_tokens).unwrap_or(0)
+    let mut planner_tokens = 0u64;
+    let mut executor_tokens = 0u64;
+    let mut planner_short = String::new();
+    let mut executor_short = String::new();
+
+    let used_tokens = if let Some((ref p_slug, p_prompt, p_out, _)) = last_planner {
+        if let Some((ref e_slug, e_prompt, e_out, _)) = last_executor {
+            let exec_delta = match (first_exec_after_planner, last_exec_after_planner) {
+                (Some(first_p), Some((last_p, last_o))) => (last_p + last_o).saturating_sub(first_p),
+                _ => 0,
+            };
+            planner_tokens = p_prompt + p_out + exec_delta;
+            executor_tokens = e_prompt + e_out;
+            planner_short = short_model_tag(p_slug);
+            executor_short = short_model_tag(e_slug);
+            planner_tokens
+        } else {
+            planner_tokens = p_prompt + p_out;
+            planner_short = short_model_tag(p_slug);
+            planner_tokens
+        }
+    } else if let Some((_, prompt, out, _)) = latest_any {
+        prompt + out
     } else {
-        0
+        pre_planner_est
     };
-    let cache_hit_rate = if let (true, Some(l)) = (pending_checkpoint.is_none(), latest) {
-        ratio(cache_read_tokens, l.prompt_tokens())
+
+    let (cache_read_tokens, cache_hit_rate, last_input_tokens, last_output_tokens) =
+        if !pending_checkpoint {
+            if let Some((_, prompt, out, cache)) = latest_any {
+                (
+                    cache,
+                    ratio(cache, prompt),
+                    prompt.saturating_sub(cache),
+                    out,
+                )
+            } else {
+                (0, 0.0, 0, 0)
+            }
+        } else {
+            (0, 0.0, 0, 0)
+        };
+
+    let bar_cached_tokens = if is_orchestrator {
+        ((used_tokens as f64) * (cache_hit_rate / 100.0)).round() as u64
     } else {
-        0.0
-    };
+        cache_read_tokens
+    }
+    .min(used_tokens);
 
     let model = database
         .model
@@ -1031,39 +1075,42 @@ pub fn summarize_steps(
         .filter(|s| !s.is_empty())
         .or_else(|| (!selected.is_empty()).then(|| selected.to_string()))
         .or_else(|| {
-            latest
-                .and_then(|l| l.model.as_deref())
-                .map(model_slug)
+            last_planner
+                .as_ref()
+                .map(|(s, _, _, _)| s.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            latest_any
+                .as_ref()
+                .map(|(s, _, _, _)| s.clone())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_default();
 
-    let ledger_limit = latest
+    let display_label = if is_orchestrator && !planner_short.is_empty() {
+        format!("Orchestrator ({planner_short})")
+    } else {
+        model_label(&model)
+    };
+
+    let ledger_limit = latest_step
         .and_then(|l| l.context_limit.filter(|&v| v > 0))
-        .or_else(|| latest.and_then(|l| l.context_window.filter(|&v| v > 0)))
-        .or_else(|| latest.and_then(|l| l.max_context_tokens.filter(|&v| v > 0)))
+        .or_else(|| latest_step.and_then(|l| l.context_window.filter(|&v| v > 0)))
+        .or_else(|| latest_step.and_then(|l| l.max_context_tokens.filter(|&v| v > 0)))
         .unwrap_or(0);
 
     let context_limit = if database.limit > 0 {
         database.limit
     } else if ledger_limit > 0 {
         ledger_limit
-    } else if is_known_model_prefix(&model) && !model.contains("orchestrator") {
+    } else if is_known_model_prefix(&model) && !model.contains("orchestrator") && !is_orchestrator {
         256_000
     } else {
         FALLBACK_LIMIT
     };
 
-    let used_tokens = totals.sum();
     let used_pct = ratio(used_tokens, context_limit);
-
-    let mut top_tools: Vec<ToolUsage> = tool_tokens
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(name, tokens)| ToolUsage { name, tokens })
-        .collect();
-    top_tools.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.name.cmp(&b.name)));
-    top_tools.truncate(5);
 
     ContextSummary {
         conversation_id: id.map(str::to_string),
@@ -1073,97 +1120,22 @@ pub fn summarize_steps(
         used_tokens,
         context_limit,
         used_pct,
-        model_label: model_label(&model),
         model,
+        model_label: display_label,
         free_tokens: context_limit.saturating_sub(used_tokens),
         cache_hit_rate,
         cache_read_tokens,
+        bar_cached_tokens,
         compaction_count,
-        compaction_saved_tokens,
-        buckets: ContextBuckets {
-            messages: BucketStat {
-                tokens: totals.messages,
-                pct: ratio(totals.messages, used_tokens),
-            },
-            replies: BucketStat {
-                tokens: totals.replies,
-                pct: ratio(totals.replies, used_tokens),
-            },
-            tools: BucketStat {
-                tokens: totals.tools,
-                pct: ratio(totals.tools, used_tokens),
-            },
-            system: BucketStat {
-                tokens: totals.system,
-                pct: ratio(totals.system, used_tokens),
-            },
-        },
-        top_tools,
-        skills_count: counts.0,
-        mcp_count: counts.1,
+        is_orchestrator,
+        planner_tokens,
+        planner_short,
+        executor_tokens,
+        executor_short,
+        last_input_tokens,
+        last_output_tokens,
+        agent_state: None,
     }
-}
-
-fn customization_counts(app_data_dir: &Path, home: Option<&Path>) -> (usize, usize) {
-    let Some(home) = home else {
-        return (0, 0);
-    };
-    let config = home.join(".gemini").join("config");
-    let mut skills = HashSet::new();
-    let plugins_dir = config.join("plugins");
-    let mut skill_roots = vec![
-        config.join("skills"),
-        app_data_dir.join("builtin").join("skills"),
-    ];
-    if let Ok(entries) = fs::read_dir(&plugins_dir) {
-        for entry in entries.flatten() {
-            skill_roots.push(entry.path().join("skills"));
-        }
-    }
-    for root in skill_roots {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if entry.path().join("SKILL.md").is_file() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        skills.insert(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let configured: HashMap<String, Value> = fs::read_to_string(config.join("mcp_config.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("mcpServers").and_then(Value::as_object).cloned())
-        .map(|obj| obj.into_iter().collect())
-        .unwrap_or_default();
-
-    let mut mcp = HashSet::new();
-    if let Ok(entries) = fs::read_dir(app_data_dir.join("mcp")) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(name) = entry.file_name().to_str() {
-                    mcp.insert(name.to_string());
-                }
-            }
-        }
-    }
-    for key in configured.keys() {
-        mcp.insert(key.clone());
-    }
-    let mcp_count = mcp
-        .into_iter()
-        .filter(|name| {
-            configured
-                .get(name)
-                .and_then(|v| v.get("disabled"))
-                .and_then(Value::as_bool)
-                != Some(true)
-        })
-        .count();
-
-    (skills.len(), mcp_count)
 }
 
 /// Bộ đọc Context (transcript JSONL + SQLite fallback) kèm LRU cache theo `mtime:size`.
@@ -1172,7 +1144,6 @@ pub struct ContextEngine {
     file_cache: HashMap<PathBuf, (String, Vec<StepRecord>)>,
     model_cache: HashMap<String, (String, DatabaseMeta, String)>,
     summary_cache: HashMap<String, (String, ContextSummary)>,
-    counts_cache: HashMap<PathBuf, (i64, (usize, usize))>,
 }
 
 impl ContextEngine {
@@ -1182,7 +1153,6 @@ impl ContextEngine {
             file_cache: HashMap::new(),
             model_cache: HashMap::new(),
             summary_cache: HashMap::new(),
-            counts_cache: HashMap::new(),
         }
     }
 
@@ -1210,19 +1180,6 @@ impl ContextEngine {
         steps
     }
 
-    fn read_counts(&mut self, app_data_dir: &Path, now: i64) -> (usize, usize) {
-        if let Some((at, counts)) = self.counts_cache.get(app_data_dir) {
-            if now >= *at && now - *at < 10_000 {
-                return *counts;
-            }
-        }
-        let home = self.paths.cli_dir.parent().and_then(Path::parent);
-        let counts = customization_counts(app_data_dir, home);
-        self.counts_cache
-            .insert(app_data_dir.to_path_buf(), (now, counts));
-        counts
-    }
-
     /// Đọc tóm tắt Context của `conversation_id` từ `app_data_dir` (mặc định `&self.paths.cli_dir`).
     pub fn read(
         &mut self,
@@ -1230,11 +1187,10 @@ impl ContextEngine {
         app_data_dir: Option<&Path>,
     ) -> ContextSummary {
         let Some(id) = conversation_id.filter(|s| is_valid_id(s)) else {
-            return summarize_steps(&[], None, false, &DatabaseMeta::default(), "", 0, (0, 0));
+            return summarize_steps(&[], None, false, &DatabaseMeta::default(), "", 0);
         };
         let data_dir = app_data_dir.unwrap_or(&self.paths.cli_dir).to_path_buf();
         let scope = format!("{id}::{}", data_dir.display());
-        let now = now_ms();
 
         let logs_dir = self.paths.transcript_logs_dir(&data_dir, id);
         let full_path = logs_dir.join("transcript_full.jsonl");
@@ -1285,10 +1241,9 @@ impl ContextEngine {
             }
         };
 
-        let counts = self.read_counts(&data_dir, now);
         let summary_key = format!(
-            "{full_fp}|{compact_fp}|{model_key}|{:?}|{}|{selected}|{},{}",
-            database.model, database.limit, counts.0, counts.1
+            "{full_fp}|{compact_fp}|{model_key}|{:?}|{}|{selected}",
+            database.model, database.limit
         );
 
         if let Some((k, cached_summary)) = self.summary_cache.get(&scope) {
@@ -1321,15 +1276,7 @@ impl ContextEngine {
         .max()
         .unwrap_or(0);
 
-        let summary = summarize_steps(
-            &steps,
-            Some(id),
-            true,
-            &database,
-            &selected,
-            updated_at_ms,
-            counts,
-        );
+        let summary = summarize_steps(&steps, Some(id), true, &database, &selected, updated_at_ms);
 
         if self.summary_cache.len() > 12 {
             if let Some(k) = self.summary_cache.keys().next().cloned() {
@@ -1364,13 +1311,14 @@ mod tests {
             model_label("gemini-pro-orchestrator"),
             "Orchestrator (Carbon)"
         );
+        assert_eq!(model_label("Orchestrator (Neon)"), "Orchestrator (Neon)");
 
         let pbtxt = "last_selected_agent_model : \"MODEL_PLACEHOLDER_M537\"\n";
         assert_eq!(selected_model_from_state(pbtxt), "gemini-4-neon-high");
     }
 
     #[test]
-    fn summarizes_steps_with_tools_cache_and_compaction() {
+    fn summarizes_steps_with_cache_and_compaction() {
         let steps = vec![
             StepRecord {
                 step_type: "USER_INPUT".into(),
@@ -1422,16 +1370,175 @@ mod tests {
             },
             "",
             1234,
-            (2, 1),
         );
 
         assert!(summary.available);
         assert_eq!(summary.compaction_count, 1);
-        assert_eq!(summary.compaction_saved_tokens, 21_000 - 10_000);
         assert_eq!(summary.used_tokens, 10_200);
         assert_eq!(summary.cache_read_tokens, 5_000);
         assert!((summary.cache_hit_rate - 50.0).abs() < 0.01);
+        assert_eq!(summary.last_input_tokens, 5_000);
+        assert_eq!(summary.last_output_tokens, 200);
         assert_eq!(summary.model_label, "Gemini 4 Neon High");
+    }
+
+    #[test]
+    fn orchestrator_tracks_planner_plus_exec_delta_and_ignores_model_switch_drops() {
+        let steps = vec![
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(20_000),
+                cache_read_tokens: Some(130_308),
+                output_tokens: Some(699),
+                ..Default::default()
+            },
+            // Chuyển sang Hydrogen tụt >12% (150.3k -> 130.0k): KHÔNG được đếm là Cmp!
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-hydrogen-xhigh".into()),
+                input_tokens: Some(129_989),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(339),
+                ..Default::default()
+            },
+            // Turn Planner chính ở cuối cửa sổ
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(2_592),
+                cache_read_tokens: Some(507_235),
+                output_tokens: Some(741),
+                ..Default::default()
+            },
+            // Chuyển sang Executor chạy nối tiếp nhiều step
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-hydrogen-xhigh".into()),
+                input_tokens: Some(451_987),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(270),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-hydrogen-xhigh".into()),
+                input_tokens: Some(2_974),
+                cache_read_tokens: Some(450_745),
+                output_tokens: Some(1_289),
+                ..Default::default()
+            },
+        ];
+
+        let summary = summarize_steps(
+            &steps,
+            Some("orch"),
+            true,
+            &DatabaseMeta {
+                model: Some("gemini-4-neon-high".into()),
+                limit: 512_000,
+                retry: false,
+            },
+            "",
+            999,
+        );
+
+        assert_eq!(summary.compaction_count, 0);
+        assert!(summary.is_orchestrator);
+        assert_eq!(summary.model_label, "Orchestrator (Neon)");
+        assert_eq!(summary.planner_short, "Neon");
+        assert_eq!(summary.executor_short, "Hyd");
+        // 509,827 + 741 + ((453,719 + 1,289) - 451,987) = 513,589
+        assert_eq!(summary.used_tokens, 513_589);
+        assert_eq!(summary.planner_tokens, 513_589);
+        assert_eq!(summary.executor_tokens, 455_008);
+        assert!(summary.cache_hit_rate > 99.0);
+        assert_eq!(summary.cache_read_tokens, 450_745);
+        assert_eq!(summary.last_input_tokens, 2_974);
+        assert_eq!(summary.last_output_tokens, 1_289);
+        assert!(summary.bar_cached_tokens > 500_000);
+    }
+
+    #[test]
+    fn checkpoint_resets_window_and_imported_chat_has_no_false_compaction() {
+        let steps = vec![
+            // Chat import từ Desktop bắt đầu giữa chừng ở mức prompt cao
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                step_index: Some(818),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(328_269),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(500),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                step_index: Some(824),
+                model: Some("gemini-4-hydrogen-high".into()),
+                input_tokens: Some(280_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(250),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "CHECKPOINT".into(),
+                step_index: Some(1011),
+                output_tokens: Some(4_400),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                step_index: Some(1012),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(36_227),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(400),
+                ..Default::default()
+            },
+        ];
+
+        let summary = summarize_steps(&steps, Some("imp"), true, &DatabaseMeta::default(), "", 10);
+        assert_eq!(summary.compaction_count, 1);
+        assert_eq!(summary.used_tokens, 36_627);
+        assert!(!summary.is_orchestrator);
+        assert_eq!(summary.model_label, "Gemini 4 Neon High");
+    }
+
+    #[test]
+    fn statusline_snapshot_parses_and_merges_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sl.json");
+        let raw = r#"{
+            "conversation_id": "11111111-1111-1111-1111-111111111111",
+            "agent_state": "idle",
+            "model": {"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)"},
+            "context_window": {
+                "context_window_size": 1048576,
+                "used_percentage": 0,
+                "current_usage": {
+                    "input_tokens": 2500,
+                    "cache_read_input_tokens": 47500,
+                    "output_tokens": 600
+                }
+            }
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let snap = read_statusline_snapshot(&path).unwrap();
+        let mut summary = summarize_steps(&[], Some("11111111-1111-1111-1111-111111111111"), true, &DatabaseMeta::default(), "", 0);
+        assert_eq!(summary.context_limit, 512_000);
+        summary.apply_statusline(&snap);
+
+        assert_eq!(summary.agent_state.as_deref(), Some("idle"));
+        assert_eq!(summary.model_label, "Orchestrator (Neon)");
+        assert!(summary.is_orchestrator);
+        assert_eq!(summary.context_limit, 512_000);
+        assert!(summary.available);
+        assert_eq!(summary.used_tokens, 50_600);
+        assert_eq!(summary.cache_read_tokens, 47_500);
+        assert_eq!(summary.last_input_tokens, 2_500);
+        assert_eq!(summary.last_output_tokens, 600);
     }
 
     #[test]
@@ -1475,7 +1582,8 @@ mod tests {
         assert_eq!(summary.context_limit, 512_000);
         assert_eq!(summary.model_label, "Gemini 4 Neon High");
         assert_eq!(summary.used_tokens, 20_400);
-        assert_eq!(summary.buckets.messages.tokens, 500);
-        assert_eq!(summary.buckets.replies.tokens, 400);
+        assert_eq!(summary.cache_read_tokens, 15_000);
+        assert_eq!(summary.last_input_tokens, 5_000);
+        assert_eq!(summary.last_output_tokens, 400);
     }
 }

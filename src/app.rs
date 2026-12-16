@@ -22,13 +22,15 @@ use ratatui_image::picker::Picker;
 use vt100::MouseProtocolMode;
 
 use crate::config::AppPaths;
-use crate::data::context::{ContextEngine, ContextSummary};
+use crate::data::context::{
+    read_statusline_snapshot, ContextEngine, ContextSummary, StatusLineSnapshot,
+};
 use crate::data::conversations::{
     delete_cli_conversation, find_newest_active_cli_conversation, rename_conversation,
     ConversationItem, ConversationStore, ListScope, ProjectGroup,
 };
 use crate::data::export::export_conversation;
-use crate::data::now_ms;
+use crate::data::{file_fingerprint, is_valid_id, now_ms};
 use crate::data::quota::{
     fetch_agy_quota, resolve_agy_executable, QuotaData, QUOTA_REFRESH_INTERVAL_MS,
 };
@@ -94,6 +96,7 @@ pub struct App {
     pub status_msg: Option<(String, Instant)>,
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
+    statusline_cache: Option<(String, StatusLineSnapshot)>,
     pub copy_mode: Option<CopyModeState>,
     image_picker: Picker,
     pub clip_preview: Option<ClipPreviewState>,
@@ -146,6 +149,7 @@ impl App {
             status_msg: None,
             layout: LayoutRects::default(),
             pty_session: None,
+            statusline_cache: None,
             copy_mode: None,
             image_picker: Picker::halfblocks(),
             clip_preview: None,
@@ -245,7 +249,50 @@ impl App {
         self.refresh_context();
     }
 
+    /// Đọc snapshot `statusLine` live của phiên PTY đang chạy kèm cache theo `mtime:size`.
+    fn read_live_statusline(&mut self) -> (Option<StatusLineSnapshot>, bool) {
+        let Some(path) = self
+            .pty_session
+            .as_ref()
+            .and_then(PtySession::statusline_path)
+        else {
+            return (None, false);
+        };
+        let fp = file_fingerprint(path);
+        if fp.is_empty() {
+            return (None, false);
+        }
+        if let Some((ref cached_fp, ref snap)) = self.statusline_cache {
+            if cached_fp == &fp {
+                return (Some(snap.clone()), false);
+            }
+        }
+        let Some(snap) = read_statusline_snapshot(path) else {
+            return (None, false);
+        };
+        self.statusline_cache = Some((fp, snap.clone()));
+        (Some(snap), true)
+    }
+
     fn refresh_context(&mut self) {
+        let (live_snap, _) = if self.pty_session.is_some() {
+            self.read_live_statusline()
+        } else {
+            (None, false)
+        };
+
+        if self.active_conv_id.is_none()
+            && self.tracking_new_session
+            && self.pty_session.is_some()
+        {
+            let mut summary = self.context_engine.read(None, None);
+            if let Some(ref snap) = live_snap {
+                summary.apply_statusline(snap);
+            }
+            self.context = summary;
+            return;
+        }
+
         let target_id = self.active_conv_id.as_deref().or_else(|| {
             self.rows.get(self.selected_idx).and_then(|r| match r {
                 SidebarRow::Conversation { item, .. } => Some(item.id.as_str()),
@@ -269,7 +316,16 @@ impl App {
         } else {
             &self.paths.cli_dir
         };
-        self.context = self.context_engine.read(Some(id), Some(data_dir));
+        let mut summary = self.context_engine.read(Some(id), Some(data_dir));
+        if self.active_conv_id.as_deref() == Some(id) {
+            if let Some(ref snap) = live_snap {
+                let sl_id = snap.conversation_id.trim();
+                if sl_id.is_empty() || sl_id == id {
+                    summary.apply_statusline(snap);
+                }
+            }
+        }
+        self.context = summary;
     }
 
     fn pty_dimensions(&self) -> (u16, u16) {
@@ -286,6 +342,7 @@ impl App {
             session.shutdown();
         }
         self.pty_session = None;
+        self.statusline_cache = None;
         self.copy_mode = None;
         self.active_conv_id = None;
         self.importing_desktop_id = None;
@@ -318,6 +375,7 @@ impl App {
                 self.active_conv_id = None;
                 self.tracking_new_session = true;
                 self.focus = Focus::Agent;
+                self.refresh_context();
                 self.flash_status("Started new conversation");
             }
             Err(err) => {
@@ -1318,6 +1376,26 @@ impl App {
             }
         }
 
+        if self.pty_session.is_some()
+            && self.importer.is_none()
+            && self.importing_desktop_id.is_none()
+        {
+            let (live_snap, sl_updated) = self.read_live_statusline();
+            if let Some(snap) = live_snap {
+                let sl_cid = snap.conversation_id.trim();
+                if is_valid_id(sl_cid) && self.active_conv_id.as_deref() != Some(sl_cid) {
+                    self.active_conv_id = Some(sl_cid.to_string());
+                    self.tracking_new_session = false;
+                    self.store.invalidate();
+                    self.refresh_data();
+                    changed = true;
+                } else if sl_updated {
+                    self.refresh_context();
+                    changed = true;
+                }
+            }
+        }
+
         // Phát hiện tiến trình PTY con vừa kết thúc
         if self
             .pty_session
@@ -1757,5 +1835,64 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(saw_path);
+    }
+
+    #[test]
+    fn renders_orchestrator_context_and_welcome_preview() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        fs::create_dir_all(&paths.cli_dir).unwrap();
+        let cid = "33333333-3333-3333-3333-333333333333";
+
+        let conn = Connection::open(&paths.summaries_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                app_data_dir TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Orch Preview', '', 5, '2026-12-16T12:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+            params![cid],
+        )
+        .unwrap();
+
+        let logs = paths.transcript_logs_dir(&paths.cli_dir, cid);
+        fs::create_dir_all(&logs).unwrap();
+        let jsonl = concat!(
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":2592,\"cache_read_tokens\":507235,\"output_tokens\":741}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"model\":\"gemini-4-hydrogen-xhigh\",\"input_tokens\":451987,\"cache_read_tokens\":0,\"output_tokens\":270}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":3,\"model\":\"gemini-4-hydrogen-xhigh\",\"input_tokens\":2974,\"cache_read_tokens\":450745,\"output_tokens\":1289}\n",
+        );
+        fs::write(logs.join("transcript_full.jsonl"), jsonl).unwrap();
+
+        let mut app = App::new(paths, false);
+        // Chọn row cuộc trò chuyện ở màn hình Welcome (chưa mở PTY): Cách A phải preview ngay!
+        app.selected_idx = 1;
+        app.refresh_context();
+        assert!(app.active_conv_id.is_none());
+        assert!(app.context.is_orchestrator);
+        assert_eq!(app.context.used_tokens, 513_589);
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(rendered.contains("Orchestrator (Neon)"), "rendered:\n{rendered}");
+        assert!(rendered.contains("513.6k / 512k"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Plan 513.6k (Neon)"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Exec 455.0k (Hyd)"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Cache 99% (451k)"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Last +3.0k / 1.3k"), "rendered:\n{rendered}");
     }
 }

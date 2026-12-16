@@ -14,9 +14,7 @@ use crate::data::quota::format_quota_snapshot;
 use crate::keymap::Focus;
 use crate::ui::modals;
 use crate::ui::text_input::{display_width, pad_text, truncate_text};
-use crate::ui::{
-    ACCENT, AMBER, BG_SEL, BLUE, BORDER_DIM, CYAN, GREEN, INK, MUTED, ORANGE, PURPLE, RED,
-};
+use crate::ui::{ACCENT, AMBER, BG_SEL, BORDER_DIM, CYAN, GREEN, INK, MUTED, PURPLE, RED};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
@@ -111,31 +109,47 @@ fn context_bar_line(app: &App, cols: usize) -> Line<'static> {
         return Line::from(Span::styled("░".repeat(width), Style::default().fg(MUTED)));
     }
 
-    let buckets = [
-        (ctx.buckets.messages.tokens, BLUE),
-        (ctx.buckets.replies.tokens, PURPLE),
-        (ctx.buckets.tools.tokens, ORANGE),
-        (ctx.buckets.system.tokens, GREEN),
-    ];
+    let cached = ctx.bar_cached_tokens.min(ctx.used_tokens);
+    let uncached = ctx.used_tokens.saturating_sub(cached);
 
-    let mut used_cells = 0usize;
-    let mut spans = Vec::new();
-    for (count, color) in buckets {
-        let mut cells = if count > 0 {
-            ((count as f64 / limit as f64) * width as f64).round() as usize
-        } else {
-            0
-        };
-        if count > 0 && cells == 0 && used_cells < width {
-            cells = 1;
-        }
-        cells = cells.min(width.saturating_sub(used_cells));
-        if cells > 0 {
-            spans.push(Span::styled("█".repeat(cells), Style::default().fg(color)));
-            used_cells += cells;
-        }
+    let mut total_used_cells = ((ctx.used_tokens as f64 / limit as f64) * width as f64)
+        .round() as usize;
+    if ctx.used_tokens > 0 && total_used_cells == 0 {
+        total_used_cells = 1;
     }
-    let free_cells = width.saturating_sub(used_cells);
+    total_used_cells = total_used_cells.min(width);
+
+    let mut cached_cells = if cached > 0 {
+        ((cached as f64 / limit as f64) * width as f64).round() as usize
+    } else {
+        0
+    };
+    if cached > 0 && cached_cells == 0 && total_used_cells > 0 {
+        cached_cells = 1;
+    }
+    cached_cells = cached_cells.min(total_used_cells);
+
+    let mut uncached_cells = total_used_cells.saturating_sub(cached_cells);
+    if uncached > 0 && uncached_cells == 0 && cached_cells > 1 {
+        // Giữ tối thiểu 1 ô tím cho phần chưa cache để phân biệt với 100% cache hit.
+        uncached_cells = 1;
+        cached_cells = total_used_cells - 1;
+    }
+
+    let mut spans = Vec::new();
+    if cached_cells > 0 {
+        spans.push(Span::styled(
+            "█".repeat(cached_cells),
+            Style::default().fg(CYAN),
+        ));
+    }
+    if uncached_cells > 0 {
+        spans.push(Span::styled(
+            "█".repeat(uncached_cells),
+            Style::default().fg(PURPLE),
+        ));
+    }
+    let free_cells = width.saturating_sub(cached_cells + uncached_cells);
     if free_cells > 0 {
         spans.push(Span::styled(
             "░".repeat(free_cells),
@@ -183,16 +197,31 @@ fn shorten_countdown(text: Option<&str>) -> String {
 fn build_context_lines(app: &App, cols: usize, compact: bool) -> Vec<Line<'static>> {
     let ctx = &app.context;
     let known = ctx.available || ctx.is_empty || ctx.used_tokens > 0;
-    let model_text = if ctx.model_label.is_empty() {
+    let running = ctx.agent_state.as_deref() == Some("running");
+    let model_display = if running && !ctx.model_label.is_empty() {
+        format!("● {}", ctx.model_label)
+    } else {
+        ctx.model_label.clone()
+    };
+    let model_text = if model_display.is_empty() {
         String::new()
     } else {
-        truncate_text(&ctx.model_label, cols.saturating_sub(9).max(8))
+        truncate_text(&model_display, cols.saturating_sub(9).max(8))
     };
 
     let pct_str = if known {
         format!("{:.1}%", ctx.used_pct)
     } else {
         "—".to_string()
+    };
+    let pct_color = if !known {
+        INK
+    } else if ctx.used_pct >= 95.0 {
+        RED
+    } else if ctx.used_pct >= 80.0 {
+        AMBER
+    } else {
+        INK
     };
     let tok_str = if known {
         format!(
@@ -229,14 +258,14 @@ fn build_context_lines(app: &App, cols: usize, compact: bool) -> Vec<Line<'stati
             &model_text,
             cols,
             Style::default().fg(INK).add_modifier(Modifier::BOLD),
-            Style::default().fg(ACCENT),
+            Style::default().fg(if running { CYAN } else { ACCENT }),
             None,
         ),
         two_col_line(
             &pct_str,
             &tok_str,
             cols,
-            Style::default().fg(INK).add_modifier(Modifier::BOLD),
+            Style::default().fg(pct_color).add_modifier(Modifier::BOLD),
             Style::default().fg(INK),
             None,
         ),
@@ -252,38 +281,54 @@ fn build_context_lines(app: &App, cols: usize, compact: bool) -> Vec<Line<'stati
     ];
 
     if !compact {
-        let col_w = (cols.saturating_sub(1) / 2).max(6);
-        let fmt_bucket = |dot_color: Color, label: &str, val: u64| -> Vec<Span<'static>> {
-            let val_text = if known {
-                format_tokens(val, usize::from(val < 100_000))
+        if ctx.is_orchestrator && ctx.planner_tokens > 0 && ctx.executor_tokens > 0 {
+            lines.push(two_col_line(
+                &format!(
+                    "Plan {} ({})",
+                    format_tokens(ctx.planner_tokens, 1),
+                    ctx.planner_short
+                ),
+                &format!(
+                    "Exec {} ({})",
+                    format_tokens(ctx.executor_tokens, 1),
+                    ctx.executor_short
+                ),
+                cols,
+                Style::default().fg(CYAN),
+                Style::default().fg(MUTED),
+                None,
+            ));
+            lines.push(two_col_line(
+                &format!("Free {}", format_tokens(ctx.free_tokens, 0)),
+                &format!(
+                    "Last +{} / {}",
+                    format_tokens(ctx.last_input_tokens, 1),
+                    format_tokens(ctx.last_output_tokens, 1)
+                ),
+                cols,
+                Style::default().fg(MUTED),
+                Style::default().fg(MUTED),
+                None,
+            ));
+        } else if known {
+            let right_extra = if ctx.compaction_count > 0 {
+                format!("{} free", format_tokens(ctx.free_tokens, 0))
             } else {
-                "—".to_string()
+                "Cmp 0".to_string()
             };
-            let max_label = col_w
-                .saturating_sub(2 + display_width(&val_text) + 1)
-                .max(2);
-            let cut_label = truncate_text(label, max_label);
-            let gap = col_w
-                .saturating_sub(2 + display_width(&cut_label) + display_width(&val_text))
-                .max(1);
-            vec![
-                Span::styled("● ", Style::default().fg(dot_color)),
-                Span::styled(cut_label, Style::default().fg(MUTED)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(val_text, Style::default().fg(INK)),
-            ]
-        };
-
-        let mut r1 = fmt_bucket(BLUE, "Msg", ctx.buckets.messages.tokens);
-        r1.push(Span::raw(" "));
-        r1.extend(fmt_bucket(PURPLE, "Rep", ctx.buckets.replies.tokens));
-
-        let mut r2 = fmt_bucket(ORANGE, "Tool", ctx.buckets.tools.tokens);
-        r2.push(Span::raw(" "));
-        r2.extend(fmt_bucket(GREEN, "Sys", ctx.buckets.system.tokens));
-
-        lines.push(Line::from(r1));
-        lines.push(Line::from(r2));
+            lines.push(two_col_line(
+                &format!(
+                    "Last +{} in · {} out",
+                    format_tokens(ctx.last_input_tokens, 1),
+                    format_tokens(ctx.last_output_tokens, 1)
+                ),
+                &right_extra,
+                cols,
+                Style::default().fg(MUTED),
+                Style::default().fg(MUTED),
+                None,
+            ));
+        }
     }
 
     lines

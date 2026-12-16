@@ -1,17 +1,50 @@
+use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde_json::Value;
 
 use crate::config::AppPaths;
 use crate::data::now_ms;
 use crate::data::quota::resolve_agy_executable;
 use crate::pty::terminal::VtTerminal;
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn statusline_runtime_dir() -> PathBuf {
+    env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir)
+}
+
+fn user_has_custom_statusline(cli_dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(cli_dir.join("settings.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(sl) = val.get("statusLine").and_then(Value::as_object) else {
+        return false;
+    };
+    let enabled = sl.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let has_cmd = sl
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    enabled && has_cmd
+}
 
 /// Quản lý một phiên PTY nhúng chạy tiến trình con (`agy`) kèm luồng đọc nền đổ vào `VtTerminal`.
 pub struct PtySession {
@@ -22,6 +55,7 @@ pub struct PtySession {
     exited: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
+    statusline_path: Option<PathBuf>,
     cwd: PathBuf,
     started_ms: i64,
     size: (u16, u16),
@@ -100,6 +134,7 @@ impl PtySession {
             exited,
             dirty,
             reader_thread: Some(reader_thread),
+            statusline_path: None,
             cwd: cwd.to_path_buf(),
             started_ms: now_ms(),
             size: (safe_rows, safe_cols),
@@ -128,12 +163,42 @@ impl PtySession {
             }
         };
 
-        let args: Vec<&str> = match resume_id {
-            Some(id) if !id.is_empty() => vec!["-r", id],
-            _ => Vec::new(),
-        };
+        let mut args_owned: Vec<String> = Vec::new();
+        if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+            args_owned.push("-r".to_string());
+            args_owned.push(id.to_string());
+        }
 
-        Self::spawn_command(&program, &args, &target_cwd, rows, cols)
+        let mut statusline_path: Option<PathBuf> = None;
+        if !user_has_custom_statusline(&paths.cli_dir) {
+            if let Ok(self_exe) = env::current_exe() {
+                let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+                let sl_path = statusline_runtime_dir()
+                    .join(format!("agy-tui-sl-{}-{seq}.json", std::process::id()));
+                let cmd_str = format!(
+                    "{} --statusline-sink {}",
+                    shell_single_quote(&self_exe.to_string_lossy()),
+                    shell_single_quote(&sl_path.to_string_lossy())
+                );
+                let settings_val = serde_json::json!({
+                    "statusLine": {
+                        "type": "command",
+                        "command": cmd_str,
+                        "enabled": true,
+                        "padding": 0,
+                        "stack_with_default": true
+                    }
+                });
+                args_owned.push("--settings".to_string());
+                args_owned.push(settings_val.to_string());
+                statusline_path = Some(sl_path);
+            }
+        }
+
+        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        let mut session = Self::spawn_command(&program, &arg_refs, &target_cwd, rows, cols)?;
+        session.statusline_path = statusline_path;
+        Ok(session)
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -194,6 +259,10 @@ impl PtySession {
             .unwrap_or_default()
     }
 
+    pub fn statusline_path(&self) -> Option<&Path> {
+        self.statusline_path.as_deref()
+    }
+
     pub fn started_ms(&self) -> i64 {
         self.started_ms
     }
@@ -209,6 +278,26 @@ impl PtySession {
         }
         let _ = self.child.wait();
         let _ = self.reader_thread.take();
+        if let Some(sl_path) = self.statusline_path.take() {
+            let _ = fs::remove_file(&sl_path);
+            if let (Some(parent), Some(fname)) = (
+                sl_path.parent(),
+                sl_path.file_name().and_then(|s| s.to_str()),
+            ) {
+                let tmp_prefix = format!("{fname}.tmp.");
+                if let Ok(entries) = fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(&tmp_prefix))
+                        {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -246,5 +335,27 @@ mod tests {
         assert!(saw_text, "screen was: {}", session.screen_text());
         session.shutdown();
         assert!(session.has_exited());
+    }
+
+    #[test]
+    fn custom_statusline_detection_and_quoting_behave_safely() {
+        assert_eq!(shell_single_quote("/tmp/a'b c"), "'/tmp/a'\\''b c'");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(!user_has_custom_statusline(tmp.path()));
+
+        fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"statusLine":{"type":"command","command":"my-sl.sh","enabled":false}}"#,
+        )
+        .unwrap();
+        assert!(!user_has_custom_statusline(tmp.path()));
+
+        fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"statusLine":{"type":"command","command":"my-sl.sh","enabled":true}}"#,
+        )
+        .unwrap();
+        assert!(user_has_custom_statusline(tmp.path()));
     }
 }
