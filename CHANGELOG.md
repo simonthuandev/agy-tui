@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-16
+
+### Added
+- **Live `statusLine` Telemetry Bridge:** Added internal `--statusline-sink` mode wired via `agy --settings` (`stack_with_default: true`) to stream live model selection, `agent_state` (`●` running indicator), active `conversation_id`, and `current_usage` without touching `~/.gemini/antigravity-cli/settings.json`.
+- **Close Active Session Shortcut (`Alt+x`):** Added global `Alt+x` keybinding (works across Sidebar, Agent pane, and Copy Mode) to close the running `agy` PTY cleanly, return to the Welcome screen, and immediately restore Sidebar Context previews.
+- **Automated Release Notes Extraction:** Updated `.github/workflows/release.yml` to automatically extract the matching version section from `CHANGELOG.md` into GitHub Releases alongside generated changelog links.
+
+### Changed
+- **Orchestrator-Aware Context Panel:** Replaced heuristic token buckets (`Msg`/`Rep`/`Tool`/`Sys`) with real API metrics — tracking Planner + Executor deltas (`Plan` / `Exec`) in Orchestrator mode, a 2-tone `Cached` vs `Uncached` progress bar, `Last +in / out`, threshold alerts at `>= 80%` / `>= 95%`, and live Welcome-screen hover previews.
+
+### Fixed
+- **Terminal Notification Passthrough:** Forwarded `OSC 9`, `OSC 99`, `OSC 777;notify;`, and standalone `BEL` (`\x07`) sequences out of the embedded `agy` PTY (with automatic `tmux` DCS passthrough wrapping when `TMUX` is active), without false triggers from title/progress OSC terminators.
+- **Orchestrator False Compaction & Ratchet Drift:** Stopped miscounting `Neon <-> Hydrogen` model switches as context compactions (`Cmp`) and eliminated the `reconcile()` ratchet inflation on Desktop-imported chats.
+- **Prompt Preservation on `Enter`:** Pressing `Enter` on the already-open conversation in the Sidebar now focuses the Agent pane instead of restarting the `agy` PTY and discarding draft input.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

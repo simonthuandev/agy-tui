@@ -1,6 +1,6 @@
 [package]
 name = "agy-tui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Standalone ultra-lightweight Rust TUI wrapper for Antigravity CLI"
 license = "MIT"
