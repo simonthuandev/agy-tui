@@ -15,8 +15,10 @@ pub const INK: Color = Color::Indexed(252);
 pub const MUTED: Color = Color::Indexed(244);
 pub const ACCENT: Color = Color::Indexed(111);
 pub const CYAN: Color = Color::Indexed(81);
+#[allow(dead_code)]
 pub const BLUE: Color = Color::Indexed(75);
 pub const PURPLE: Color = Color::Indexed(141);
+#[allow(dead_code)]
 pub const ORANGE: Color = Color::Indexed(209);
 pub const GREEN: Color = Color::Indexed(78);
 pub const AMBER: Color = Color::Indexed(214);

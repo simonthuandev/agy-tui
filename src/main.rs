@@ -8,6 +8,9 @@ mod system;
 mod ui;
 
 use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use config::AppPaths;
 use data::context::{compact_tokens, ContextEngine};
@@ -51,8 +54,20 @@ fn run_data_check(paths: &AppPaths) {
     if let Some(conv) = newest {
         let mut ctx_engine = ContextEngine::new(paths.clone());
         let ctx = ctx_engine.read(Some(&conv.id), Some(&paths.cli_dir));
+        let orch_part = if ctx.is_orchestrator && ctx.planner_tokens > 0 && ctx.executor_tokens > 0
+        {
+            format!(
+                " | Plan {} ({}) / Exec {} ({})",
+                compact_tokens(ctx.planner_tokens, true),
+                ctx.planner_short,
+                compact_tokens(ctx.executor_tokens, true),
+                ctx.executor_short
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "Latest Context ({}): {} | {:.1}% ({} / {}) | Cache {:.0}% ({}) | Msg {} · Rep {} · Tool {} · Sys {}",
+            "Latest Context ({}): {} | {:.1}% ({} / {}) | Cache {:.0}% ({}){} | Last +{} / {} | Cmp {}",
             conv.title,
             ctx.model_label,
             ctx.used_pct,
@@ -60,10 +75,10 @@ fn run_data_check(paths: &AppPaths) {
             compact_tokens(ctx.context_limit, false),
             ctx.cache_hit_rate,
             compact_tokens(ctx.cache_read_tokens, false),
-            compact_tokens(ctx.buckets.messages.tokens, true),
-            compact_tokens(ctx.buckets.replies.tokens, true),
-            compact_tokens(ctx.buckets.tools.tokens, true),
-            compact_tokens(ctx.buckets.system.tokens, true),
+            orch_part,
+            compact_tokens(ctx.last_input_tokens, true),
+            compact_tokens(ctx.last_output_tokens, true),
+            ctx.compaction_count,
         );
     } else {
         println!("Latest Context: (no CLI conversations found)");
@@ -110,6 +125,7 @@ OPTIONS:
 
 KEYBINDINGS:
     Alt+h/l, Alt+←/→    Switch focus between Sidebar and Agent pane
+    Alt+x               Close active chat (return to Welcome)
     Alt+v, Alt+[        Enter built-in Vim Copy Mode (scrollback + yank)
     Alt+e               Pick one or more files/images via desktop portal
     Alt+p               Preview clipboard image/files before inserting
@@ -123,7 +139,30 @@ KEYBINDINGS:
     )
 }
 
+/// Ghi atomic payload JSON từ `agy` statusLine hook mà không xuất bất kỳ ký tự nào ra stdout.
+fn write_statusline_sink(target: &Path) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf)?;
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp.{}", target.display(), std::process::id()));
+    fs::write(&tmp, &buf)?;
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--statusline-sink") {
+        if let Some(target) = env::args().nth(2) {
+            let _ = write_statusline_sink(Path::new(&target));
+        }
+        return;
+    }
+
     if env::args().any(|a| a == "-h" || a == "--help") {
         print!("{}", help_text());
         return;
@@ -161,5 +200,6 @@ mod tests {
         assert!(txt.contains("--version"));
         assert!(txt.contains("--check-data"));
         assert!(txt.contains("Alt+h/l"));
+        assert!(txt.contains("Alt+x"));
     }
 }

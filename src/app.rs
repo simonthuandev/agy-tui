@@ -22,21 +22,24 @@ use ratatui_image::picker::Picker;
 use vt100::MouseProtocolMode;
 
 use crate::config::AppPaths;
-use crate::data::context::{ContextEngine, ContextSummary};
+use crate::data::context::{
+    read_statusline_snapshot, ContextEngine, ContextSummary, StatusLineSnapshot,
+};
 use crate::data::conversations::{
     delete_cli_conversation, find_newest_active_cli_conversation, rename_conversation,
     ConversationItem, ConversationStore, ListScope, ProjectGroup,
 };
 use crate::data::export::export_conversation;
-use crate::data::now_ms;
 use crate::data::quota::{
     fetch_agy_quota, resolve_agy_executable, QuotaData, QUOTA_REFRESH_INTERVAL_MS,
 };
+use crate::data::{file_fingerprint, is_valid_id, now_ms};
 use crate::keymap::{
     apply_input_edit, map_key_event, map_text_input_key, Action, Focus, InputEdit, KeyOutcome,
 };
 use crate::pty::importer::{DesktopImporter, ImportStepAction};
 use crate::pty::session::PtySession;
+use crate::pty::terminal::format_passthrough_for_terminal;
 use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
 use crate::system::clipboard::{self, ClipboardContent};
 use crate::system::portal::{self, PortalOutcome};
@@ -94,12 +97,14 @@ pub struct App {
     pub status_msg: Option<(String, Instant)>,
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
+    statusline_cache: Option<(String, StatusLineSnapshot)>,
     pub copy_mode: Option<CopyModeState>,
     image_picker: Picker,
     pub clip_preview: Option<ClipPreviewState>,
     picking_files: bool,
     loading_clipboard: bool,
     pending_osc52: Option<String>,
+    pending_passthrough: Vec<Vec<u8>>,
     pub modal: Option<ModalState>,
     pub importing_desktop_id: Option<String>,
     pub tracking_new_session: bool,
@@ -146,12 +151,14 @@ impl App {
             status_msg: None,
             layout: LayoutRects::default(),
             pty_session: None,
+            statusline_cache: None,
             copy_mode: None,
             image_picker: Picker::halfblocks(),
             clip_preview: None,
             picking_files: false,
             loading_clipboard: false,
             pending_osc52: None,
+            pending_passthrough: Vec::new(),
             modal: None,
             importing_desktop_id: None,
             tracking_new_session: false,
@@ -245,7 +252,48 @@ impl App {
         self.refresh_context();
     }
 
+    /// Đọc snapshot `statusLine` live của phiên PTY đang chạy kèm cache theo `mtime:size`.
+    fn read_live_statusline(&mut self) -> (Option<StatusLineSnapshot>, bool) {
+        let Some(path) = self
+            .pty_session
+            .as_ref()
+            .and_then(PtySession::statusline_path)
+        else {
+            return (None, false);
+        };
+        let fp = file_fingerprint(path);
+        if fp.is_empty() {
+            return (None, false);
+        }
+        if let Some((ref cached_fp, ref snap)) = self.statusline_cache {
+            if cached_fp == &fp {
+                return (Some(snap.clone()), false);
+            }
+        }
+        let Some(snap) = read_statusline_snapshot(path) else {
+            return (None, false);
+        };
+        self.statusline_cache = Some((fp, snap.clone()));
+        (Some(snap), true)
+    }
+
     fn refresh_context(&mut self) {
+        let (live_snap, _) = if self.pty_session.is_some() {
+            self.read_live_statusline()
+        } else {
+            (None, false)
+        };
+
+        if self.active_conv_id.is_none() && self.tracking_new_session && self.pty_session.is_some()
+        {
+            let mut summary = self.context_engine.read(None, None);
+            if let Some(ref snap) = live_snap {
+                summary.apply_statusline(snap);
+            }
+            self.context = summary;
+            return;
+        }
+
         let target_id = self.active_conv_id.as_deref().or_else(|| {
             self.rows.get(self.selected_idx).and_then(|r| match r {
                 SidebarRow::Conversation { item, .. } => Some(item.id.as_str()),
@@ -269,7 +317,16 @@ impl App {
         } else {
             &self.paths.cli_dir
         };
-        self.context = self.context_engine.read(Some(id), Some(data_dir));
+        let mut summary = self.context_engine.read(Some(id), Some(data_dir));
+        if self.active_conv_id.as_deref() == Some(id) {
+            if let Some(ref snap) = live_snap {
+                let sl_id = snap.conversation_id.trim();
+                if sl_id.is_empty() || sl_id == id {
+                    summary.apply_statusline(snap);
+                }
+            }
+        }
+        self.context = summary;
     }
 
     fn pty_dimensions(&self) -> (u16, u16) {
@@ -283,9 +340,11 @@ impl App {
 
     pub fn close_pty_session(&mut self) {
         if let Some(ref mut session) = self.pty_session {
+            self.pending_passthrough.extend(session.take_passthrough());
             session.shutdown();
         }
         self.pty_session = None;
+        self.statusline_cache = None;
         self.copy_mode = None;
         self.active_conv_id = None;
         self.importing_desktop_id = None;
@@ -318,6 +377,7 @@ impl App {
                 self.active_conv_id = None;
                 self.tracking_new_session = true;
                 self.focus = Focus::Agent;
+                self.refresh_context();
                 self.flash_status("Started new conversation");
             }
             Err(err) => {
@@ -362,6 +422,14 @@ impl App {
         }
     }
 
+    fn open_or_focus_cli_session(&mut self, conv_id: &str, project_dir: Option<&Path>) {
+        if self.pty_session.is_some() && self.active_conv_id.as_deref() == Some(conv_id) {
+            self.focus = Focus::Agent;
+        } else {
+            self.open_cli_session(conv_id, project_dir);
+        }
+    }
+
     fn activate_selected(&mut self) {
         let Some(row) = self.rows.get(self.selected_idx).cloned() else {
             return;
@@ -378,12 +446,12 @@ impl App {
             SidebarRow::Conversation { item, .. } => {
                 if item.is_desktop {
                     if let Some(clone_id) = self.store.find_cli_clone_for_desktop(&item.id) {
-                        self.open_cli_session(&clone_id, item.project_dir.as_deref());
+                        self.open_or_focus_cli_session(&clone_id, item.project_dir.as_deref());
                     } else {
                         self.modal = Some(ModalState::ImportConfirm { item });
                     }
                 } else {
-                    self.open_cli_session(&item.id, item.project_dir.as_deref());
+                    self.open_or_focus_cli_session(&item.id, item.project_dir.as_deref());
                 }
             }
         }
@@ -756,7 +824,10 @@ impl App {
             if let KeyOutcome::Action(act) =
                 map_key_event(key_event, self.focus, false, self.pty_session.is_some())
             {
-                if matches!(act, Action::FocusSidebar | Action::ToggleCopyMode) {
+                if matches!(
+                    act,
+                    Action::FocusSidebar | Action::ToggleCopyMode | Action::CloseSession
+                ) {
                     self.handle_action(act);
                     return;
                 }
@@ -808,6 +879,17 @@ impl App {
         match action {
             Action::FocusSidebar => self.focus = Focus::Sidebar,
             Action::FocusAgent => self.focus = Focus::Agent,
+            Action::CloseSession => {
+                if self.pty_session.is_some() {
+                    self.close_pty_session();
+                    self.focus = Focus::Sidebar;
+                    self.store.invalidate();
+                    self.refresh_data();
+                    self.flash_status("Session closed");
+                } else {
+                    self.flash_status("No active session");
+                }
+            }
             Action::ToggleCopyMode => {
                 if self.copy_mode.is_some() {
                     self.copy_mode = None;
@@ -1251,6 +1333,10 @@ impl App {
             if session.take_dirty() {
                 changed = true;
             }
+            let passthrough = session.take_passthrough();
+            if !passthrough.is_empty() {
+                self.pending_passthrough.extend(passthrough);
+            }
         }
 
         // Chạy state machine import Desktop [D]
@@ -1318,6 +1404,26 @@ impl App {
             }
         }
 
+        if self.pty_session.is_some()
+            && self.importer.is_none()
+            && self.importing_desktop_id.is_none()
+        {
+            let (live_snap, sl_updated) = self.read_live_statusline();
+            if let Some(snap) = live_snap {
+                let sl_cid = snap.conversation_id.trim();
+                if is_valid_id(sl_cid) && self.active_conv_id.as_deref() != Some(sl_cid) {
+                    self.active_conv_id = Some(sl_cid.to_string());
+                    self.tracking_new_session = false;
+                    self.store.invalidate();
+                    self.refresh_data();
+                    changed = true;
+                } else if sl_updated {
+                    self.refresh_context();
+                    changed = true;
+                }
+            }
+        }
+
         // Phát hiện tiến trình PTY con vừa kết thúc
         if self
             .pty_session
@@ -1351,6 +1457,10 @@ impl App {
 
     pub fn take_pending_osc52(&mut self) -> Option<String> {
         self.pending_osc52.take()
+    }
+
+    pub fn take_pending_passthrough(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_passthrough)
     }
 
     pub fn shutdown(&mut self) {
@@ -1434,6 +1544,16 @@ pub fn run_tui(paths: AppPaths) -> Result<()> {
         if let Some(osc) = app.take_pending_osc52() {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(osc.as_bytes());
+            let _ = stdout.flush();
+        }
+        let passthrough = app.take_pending_passthrough();
+        if !passthrough.is_empty() {
+            let in_tmux = env::var_os("TMUX").is_some();
+            let mut stdout = io::stdout();
+            for seq in passthrough {
+                let framed = format_passthrough_for_terminal(&seq, in_tmux);
+                let _ = stdout.write_all(&framed);
+            }
             let _ = stdout.flush();
         }
 
@@ -1757,5 +1877,189 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(saw_path);
+    }
+
+    #[test]
+    fn renders_orchestrator_context_and_welcome_preview() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        fs::create_dir_all(&paths.cli_dir).unwrap();
+        let cid = "33333333-3333-3333-3333-333333333333";
+
+        let conn = Connection::open(&paths.summaries_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                app_data_dir TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Orch Preview', '', 5, '2026-12-16T12:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+            params![cid],
+        )
+        .unwrap();
+
+        let logs = paths.transcript_logs_dir(&paths.cli_dir, cid);
+        fs::create_dir_all(&logs).unwrap();
+        let jsonl = concat!(
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":2592,\"cache_read_tokens\":507235,\"output_tokens\":741}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"model\":\"gemini-4-hydrogen-xhigh\",\"input_tokens\":451987,\"cache_read_tokens\":0,\"output_tokens\":270}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":3,\"model\":\"gemini-4-hydrogen-xhigh\",\"input_tokens\":2974,\"cache_read_tokens\":450745,\"output_tokens\":1289}\n",
+        );
+        fs::write(logs.join("transcript_full.jsonl"), jsonl).unwrap();
+
+        let mut app = App::new(paths, false);
+        // Chọn row cuộc trò chuyện ở màn hình Welcome (chưa mở PTY): Cách A phải preview ngay!
+        app.selected_idx = 1;
+        app.refresh_context();
+        assert!(app.active_conv_id.is_none());
+        assert!(app.context.is_orchestrator);
+        assert_eq!(app.context.used_tokens, 513_589);
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            rendered.contains("Orchestrator (Neon)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(rendered.contains("513.6k / 512k"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("Plan 513.6k (Neon)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Exec 455.0k (Hyd)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Cache 99% (451k)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Last +3.0k / 1.3k"),
+            "rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn alt_x_closes_session_back_to_welcome_and_enter_on_active_keeps_pty() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        fs::create_dir_all(&paths.cli_dir).unwrap();
+        let cid = "44444444-4444-4444-4444-444444444444";
+
+        let conn = Connection::open(&paths.summaries_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                app_data_dir TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Active Safe', '', 2, '2026-12-16T12:00:00Z', '', 'IDLE', '', 'antigravity-cli', NULL, 0)",
+            params![cid],
+        )
+        .unwrap();
+
+        let logs = paths.transcript_logs_dir(&paths.cli_dir, cid);
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":5000,\"cache_read_tokens\":10000,\"output_tokens\":200}\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(paths, false);
+        let session =
+            PtySession::spawn_command(Path::new("/bin/sleep"), &["5"], Path::new("/tmp"), 10, 40)
+                .unwrap();
+        let initial_started_ms = session.started_ms();
+        app.pty_session = Some(session);
+        app.active_conv_id = Some(cid.to_string());
+        app.selected_idx = 1;
+        app.focus = Focus::Sidebar;
+        app.refresh_context();
+
+        // Enter vào đúng đoạn chat đang mở -> chỉ đổi focus sang Agent, không reload PTY
+        app.handle_action(Action::ActivateSelected);
+        assert_eq!(app.focus, Focus::Agent);
+        assert_eq!(
+            app.pty_session.as_ref().map(PtySession::started_ms),
+            Some(initial_started_ms)
+        );
+
+        // Alt+x đóng phiên về Welcome + trả focus Sidebar + khôi phục preview Context
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.pty_session.is_none());
+        assert!(app.active_conv_id.is_none());
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.context.available);
+        assert_eq!(app.context.used_tokens, 15_200);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Session closed")));
+
+        // Bấm Alt+x lần nữa khi đã ở Welcome -> báo nhắc nhẹ
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("No active session")));
+    }
+
+    #[test]
+    fn forwards_notification_sequences_from_pty_through_app_tick() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        let session = PtySession::spawn_command(
+            Path::new("/bin/sh"),
+            &["-c", "printf '\\033]9;Test Toast\\007\\007'"],
+            Path::new("/tmp"),
+            10,
+            40,
+        )
+        .unwrap();
+        app.pty_session = Some(session);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut captured = Vec::new();
+        while Instant::now() < deadline {
+            app.tick();
+            captured.extend(app.take_pending_passthrough());
+            if captured.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            captured,
+            vec![b"\x1b]9;Test Toast\x07".to_vec(), b"\x07".to_vec()]
+        );
     }
 }

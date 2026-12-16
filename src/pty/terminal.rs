@@ -4,6 +4,32 @@ use ratatui::style::{Color, Modifier, Style};
 use std::num::NonZeroU16;
 
 pub const SCROLLBACK_LEN: usize = 10_000;
+const MAX_PASSTHROUGH_QUEUE: usize = 64;
+const MAX_PENDING_OSC_LEN: usize = 16_384;
+
+fn is_notification_osc(payload: &[u8]) -> bool {
+    (payload.starts_with(b"9;") && !payload.starts_with(b"9;4;"))
+        || payload.starts_with(b"99;")
+        || payload.starts_with(b"777;notify;")
+}
+
+/// Bọc chuỗi escape OSC cho `tmux` (`\x1bPtmux;...\x1b\\`) khi chạy bên trong `tmux`.
+/// Tín hiệu chuông độc lập `BEL` (`\x07`) được giữ nguyên vì `tmux` tự xử lý trực tiếp.
+pub fn format_passthrough_for_terminal(seq: &[u8], in_tmux: bool) -> Vec<u8> {
+    if !in_tmux || seq == [0x07] {
+        return seq.to_vec();
+    }
+    let mut out = Vec::with_capacity(seq.len() + 16);
+    out.extend_from_slice(b"\x1bPtmux;");
+    for &b in seq {
+        if b == 0x1b {
+            out.push(0x1b);
+        }
+        out.push(b);
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyCell {
@@ -26,6 +52,7 @@ pub struct VtTerminal {
     rows: u16,
     cols: u16,
     pending_esc: Vec<u8>,
+    pending_passthrough: Vec<Vec<u8>>,
 }
 
 fn nz_u16(v: u16) -> NonZeroU16 {
@@ -41,7 +68,19 @@ impl VtTerminal {
             rows: safe_rows,
             cols: safe_cols,
             pending_esc: Vec::new(),
+            pending_passthrough: Vec::new(),
         }
+    }
+
+    fn push_passthrough(&mut self, seq: Vec<u8>) {
+        if self.pending_passthrough.len() >= MAX_PASSTHROUGH_QUEUE {
+            self.pending_passthrough.remove(0);
+        }
+        self.pending_passthrough.push(seq);
+    }
+
+    pub fn take_passthrough(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_passthrough)
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
@@ -59,10 +98,17 @@ impl VtTerminal {
         let mut i = 0usize;
 
         while i < data.len() {
-            let Some(rel) = data[i..].iter().position(|&b| b == 0x1b) else {
+            let Some(rel) = data[i..].iter().position(|&b| b == 0x1b || b == 0x07) else {
                 break;
             };
             i += rel;
+
+            if data[i] == 0x07 {
+                // BEL độc lập (không nằm cuối chuỗi OSC): chuyển tiếp ra terminal mẹ.
+                self.push_passthrough(vec![0x07]);
+                i += 1;
+                continue;
+            }
 
             if i + 1 >= data.len() {
                 if chunk_start < i {
@@ -126,6 +172,55 @@ impl VtTerminal {
                     chunk_start = i;
                 } else {
                     i = j + 1;
+                }
+            } else if data[i + 1] == b']' {
+                let mut j = i + 2;
+                let mut found: Option<(usize, usize)> = None;
+                let mut need_more = false;
+                while j < data.len() {
+                    if data[j] == 0x07 {
+                        found = Some((j, j + 1));
+                        break;
+                    }
+                    if data[j] == 0x1b {
+                        if j + 1 >= data.len() {
+                            need_more = true;
+                            break;
+                        }
+                        if data[j + 1] == b'\\' {
+                            found = Some((j, j + 2));
+                            break;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if j >= data.len() {
+                    need_more = true;
+                }
+
+                if let Some((payload_end, osc_end)) = found {
+                    if is_notification_osc(&data[i + 2..payload_end]) {
+                        if chunk_start < i {
+                            self.parser.process(&data[chunk_start..i]);
+                        }
+                        self.push_passthrough(data[i..osc_end].to_vec());
+                        i = osc_end;
+                        chunk_start = i;
+                    } else {
+                        // OSC không phải thông báo (vd OSC 0/2, OSC 8, OSC 9;4;): đi qua parser
+                        // và bỏ qua byte kết thúc 0x07 để tránh nhận nhầm thành BEL độc lập.
+                        i = osc_end;
+                    }
+                } else if need_more && data.len() - i < MAX_PENDING_OSC_LEN {
+                    if chunk_start < i {
+                        self.parser.process(&data[chunk_start..i]);
+                    }
+                    self.pending_esc.extend_from_slice(&data[i..]);
+                    return;
+                } else {
+                    i += 2;
                 }
             } else {
                 i += 2;
@@ -438,5 +533,54 @@ mod tests {
         vt.process(b"\x1b[4;36H\x1b[");
         vt.process(b"4Z");
         assert_eq!(vt.cursor_position(), (3, 8));
+    }
+
+    #[test]
+    fn intercepts_notification_oscs_and_standalone_bel_without_false_positives() {
+        let mut vt = VtTerminal::new(5, 40);
+
+        // OSC 0 đổi tiêu đề và OSC 9;4; progress KHÔNG được bắt nhầm (kể cả byte 0x07 cuối).
+        vt.process(b"\x1b]0;Window Title\x07\x1b]9;4;1;50\x07Hello");
+        assert!(vt.take_passthrough().is_empty());
+        assert!(vt.screen_text().contains("Hello"));
+
+        // Đủ 3 chuẩn OSC thông báo + BEL độc lập + tách qua nhiều chunk
+        vt.process(b"\x1b]9;Done\x07");
+        vt.process(b"\x1b]99;i=1:p=body;Hello\x1b");
+        vt.process(b"\\Mid");
+        vt.process(b"\x1b]777;notify;Title;Body\x07");
+        vt.process(b"\x07Tail");
+
+        let captured = vt.take_passthrough();
+        assert_eq!(
+            captured,
+            vec![
+                b"\x1b]9;Done\x07".to_vec(),
+                b"\x1b]99;i=1:p=body;Hello\x1b\\".to_vec(),
+                b"\x1b]777;notify;Title;Body\x07".to_vec(),
+                b"\x07".to_vec(),
+            ]
+        );
+        assert!(vt.take_passthrough().is_empty());
+
+        let text = vt.screen_text();
+        assert!(text.contains("Mid") && text.contains("Tail"), "{text:?}");
+    }
+
+    #[test]
+    fn wraps_osc_for_tmux_passthrough_and_leaves_bel_raw() {
+        assert_eq!(
+            format_passthrough_for_terminal(b"\x1b]9;Hi\x07", false),
+            b"\x1b]9;Hi\x07"
+        );
+        assert_eq!(
+            format_passthrough_for_terminal(b"\x1b]9;Hi\x07", true),
+            b"\x1bPtmux;\x1b\x1b]9;Hi\x07\x1b\\"
+        );
+        assert_eq!(
+            format_passthrough_for_terminal(b"\x1b]99;i=1;Hi\x1b\\", true),
+            b"\x1bPtmux;\x1b\x1b]99;i=1;Hi\x1b\x1b\\\x1b\\"
+        );
+        assert_eq!(format_passthrough_for_terminal(b"\x07", true), b"\x07");
     }
 }

@@ -20,6 +20,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+e", "Pick 1+ files/images to insert into agy"),
     ("Alt+p", "Preview clipboard image/files"),
     ("Alt+h/l", "Switch focus (or Alt+← / Alt+→)"),
+    ("Alt+x", "Close active chat (back to Welcome)"),
     ("Alt+r", "Refresh conversations & Model Quotas"),
     ("q", "Quit agy-tui"),
 ];

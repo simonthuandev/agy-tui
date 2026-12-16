@@ -111,6 +111,9 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -122,9 +125,38 @@ jobs:
         working-directory: dist
         run: sha256sum agy-tui-*.tar.gz > SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          tag = os.environ.get("TAG", "").strip()
+          ver = tag.lstrip("vV")
+          notes = ""
+          if ver and os.path.isfile("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              pattern = rf"(?m)^##\s+\[?v?{re.escape(ver)}\]?(?:\s|$).*$"
+              m = re.search(pattern, content)
+              if m:
+                  tail = content[m.end():]
+                  nxt = re.search(r"(?m)^##\s+", tail)
+                  section = tail[:nxt.start()] if nxt else tail
+                  section = section.strip()
+                  if section:
+                      notes = section + "\n"
+          os.makedirs("dist", exist_ok=True)
+          with open("dist/release_notes.md", "w", encoding="utf-8") as out:
+              out.write(notes)
+          PY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/release_notes.md
           generate_release_notes: true
           files: |
             dist/agy-tui-*.tar.gz

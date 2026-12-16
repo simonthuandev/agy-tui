@@ -110,6 +110,7 @@ agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
 | --- | --- |
 | `Alt+h` / `Alt+←` | Focus left Sidebar |
 | `Alt+l` / `Alt+→` | Focus right Agent pane |
+| `Alt+x` | Close active chat (back to Welcome & restore Sidebar Context preview) |
 | `Alt+v` / `Alt+[` | Toggle built-in Vim Copy Mode |
 | `Alt+e` | Pick one or more files/images via desktop portal |
 | `Alt+p` | Preview clipboard image or copied files (`Enter` insert path, `c` native `Ctrl+V`) |
