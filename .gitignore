@@ -8,4 +8,7 @@
 *~
 .DS_Store
 
+# Local
+.local/
+
 # Ghi chú: Với ứng dụng binary, Cargo.lock NÊN được commit để build tái lập 100%.
