@@ -11,7 +11,8 @@ Ultra-lightweight standalone Rust Terminal UI (`ratatui` + `portable-pty`) wrapp
 - **Standalone Binary (~2.0 MB PSS Idle RAM):** Built in pure Rust as a single `6.7 MB` stripped binary (`lto = true`), eliminating the ~225 MB Kitty/Node.js/Kitten wrapper stack while keeping `agy` itself embedded inside a lightweight PTY.
 - **2-Pane Layout (Any Terminal / `tmux`):** Left Sidebar (`44` cols default, resizable via `Alt+-` / `Alt+=` or mouse drag) + embedded `agy` PTY pane on the right. Shows a clean **Welcome screen** on startup without spawning idle `agy` processes prematurely.
 - **Live Desktop `[D]` Sync & Auto-Import:** Merges both CLI and Antigravity Desktop `conversation_summaries.db` (read-only with WAL fingerprinting) so `[D]` chats appear immediately in `[All]` (`Alt+s`) and can be auto-imported into the CLI with confirmation (`Enter` → `y`).
-- **Real-Time Context & Model Quotas:** Reads `transcript(_full).jsonl` + SQLite fallback to render token breakdown (`Msg`, `Rep`, `Tool`, `Sys`, `Cache`, `Cmp`, `Free`) and background quota usage (`G-Wk`, `G-5h`, `C-Wk`, `C-5h`) with countdowns and weekly pacing bar.
+- **Real-Time Orchestrator Context, Live Quotas & Notifications:** Tracks real API tokens (`Plan`/`Exec`, 2-tone `Cached`/`Uncached` bar, `Last +in / out`, `Cmp`) via model-agnostic Orchestrator detection + live `statusLine` telemetry (with `agy v1.6.x` `working` dot), updates **Model Quotas** instantly per turn with a 3-minute background refresh & expiry auto-refresh (`Alt+r` manual), and forwards terminal notifications (`OSC 9`/`99`/`777`, `BEL`) with `tmux` passthrough.
+- **Floating Vim Prompt Composer (`Alt+i`) & Self-Management CLI:** Draft long prompts with `INSERT`/`NORMAL`/`VISUAL` editing, per-chat draft persistence, `Ctrl+s` (Send & Keep), `Alt+Enter` (Send & Clear), and direct `Alt+e`/`Alt+p` path insertion; manage installs directly via `--update`, `--install-version <VER>`, and `--uninstall`.
 - **Full UTF-8 & IME Support:** Safe Vietnamese grapheme editing (`unicode-segmentation`), proper `fcitx5` release-event filtering, CSI `CBT`/`CHT` horizontal tab stop translation, bracketed paste, and SGR mouse scrolling.
 - **CRUD Modals, Native Portals & Markdown Export:** Create chats (`a` — Current Project, No Project, GUI folder picker, or `~` path), atomically rename CLI chats (`r`), single-press lock-safe delete (`d`), and clean Q&A Markdown export (`e`) via `ashpd` (`xdg-desktop-portal` + `zenity` fallback).
 - **Built-in Vim Copy Mode (`Alt+v` / `Alt+[`):** Free cursor navigation across 10,000 scrollback lines, `v`/`V`/`Ctrl+v` yellow visual selection, `/` incremental search (`n`/`N`), and yank via `wl-copy`/`xclip` + **OSC 52**.
@@ -98,10 +99,13 @@ install -Dm755 target/release/agy-tui ~/.local/bin/agy-tui
 ## Usage & Keybindings
 
 ```sh
-agy-tui              # Launch interactive 2-pane TUI
-agy-tui --help       # Print options and keybinding summary
-agy-tui --version    # Print version
-agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
+agy-tui                        # Launch interactive 2-pane TUI
+agy-tui --help                 # Print options and keybinding summary
+agy-tui --version              # Print version
+agy-tui --check-data           # Inspect SQLite conversations, context, and quota from CLI
+agy-tui --update               # Update to latest GitHub release (add --force to reinstall)
+agy-tui --install-version v0.1.1 # Install or downgrade to a specific release tag
+agy-tui --uninstall            # Remove installed binary (add -y/--yes to skip prompt)
 ```
 
 ### Global `Alt` Shortcuts (Work from Both Sidebar & Agent Pane)
@@ -111,6 +115,7 @@ agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
 | `Alt+h` / `Alt+←` | Focus left Sidebar |
 | `Alt+l` / `Alt+→` | Focus right Agent pane |
 | `Alt+x` | Close active chat (back to Welcome & restore Sidebar Context preview) |
+| `Alt+i` | Toggle floating bottom Vim prompt composer |
 | `Alt+v` / `Alt+[` | Toggle built-in Vim Copy Mode |
 | `Alt+e` | Pick one or more files/images via desktop portal |
 | `Alt+p` | Preview clipboard image or copied files (`Enter` insert path, `c` native `Ctrl+V`) |
@@ -133,6 +138,17 @@ agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
 | `d` | Delete selected CLI conversation |
 | `e` | Export selected conversation (`[D]` or CLI) to Markdown Q&A |
 | `q` | Quit `agy-tui` |
+
+### Floating Vim Prompt Composer (`Alt+i`)
+
+| Key | Action |
+| --- | --- |
+| `Esc` (once) / `i`/`a`/`I`/`A`/`o`/`O` | Switch between `NORMAL` and `INSERT` modes |
+| `Esc` (twice) or `Alt+i` | Hide Composer and keep the current draft |
+| `Ctrl+s` *(any mode)* | Send prompt (+ file/image paths) to `agy` and **keep** draft |
+| `Alt+Enter` *(any mode)* | Send prompt to `agy` and **clear** draft (recoverable via `u`) |
+| `ggdG` / `ggVG` + `d`, `dd`, `dw`, `yy`, `p`/`P`, `u`/`Ctrl+r` | Standard Vim editing, Visual selection (`v`/`V`), and Undo/Redo |
+| `Alt+e` / `Alt+p` | Insert file/image paths straight into Composer cursor (`c` attaches native `Ctrl+V` with `[+N img]` badge) |
 
 ### Built-in Vim Copy Mode (`Alt+v` / `Alt+[`)
 

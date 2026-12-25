@@ -16,6 +16,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("a", "New chat (Project / No Project / Folder)"),
     ("r / d / e", "Rename / Delete / Export (.md) chat"),
     ("Alt+v", "Scroll & copy mode (j/k, /, v+y)"),
+    ("Alt+i", "Vim prompt composer (Ctrl+s / Alt+⏎)"),
     ("Alt+s", "Toggle [CLI] vs [All] conversations"),
     ("Alt+e", "Pick 1+ files/images to insert into agy"),
     ("Alt+p", "Preview clipboard image/files"),
@@ -175,9 +176,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(CYAN),
         )));
     }
+    if !app.composer_open && app.pty_session.is_some() && !app.composer.is_empty() {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" Draft ({}L) · Alt+i ", app.composer.line_count()),
+                Style::default().fg(CYAN),
+            ))
+            .right_aligned(),
+        );
+    }
 
     let inner = block.inner(area);
     app.layout.agent_inner = inner;
+    app.layout.composer_area = Rect::default();
     frame.render_widget(block, area);
 
     if inner.width < 4 || inner.height < 3 {
@@ -195,7 +206,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
 
-        if app.focus == Focus::Agent && app.modal.is_none() && app.clip_preview.is_none() {
+        let focused =
+            app.focus == Focus::Agent && app.modal.is_none() && app.clip_preview.is_none();
+        if app.composer_open {
+            let max_h = ((inner.height as usize * 42) / 100)
+                .clamp(5, 16)
+                .min(inner.height as usize) as u16;
+            let h = app.composer.desired_height(inner.width, max_h);
+            let comp_rect = Rect {
+                x: inner.x,
+                y: inner.y + inner.height.saturating_sub(h),
+                width: inner.width,
+                height: h,
+            };
+            app.layout.composer_area = comp_rect;
+            if let Some((cx, cy)) = app.composer.render(frame, comp_rect, focused) {
+                if focused {
+                    frame.set_cursor_position((cx, cy));
+                }
+            }
+        } else if focused {
             if let Some((cur_r, cur_c)) = cursor_info {
                 let cx = inner.x + cur_c.min(inner.width.saturating_sub(1));
                 let cy = inner.y + cur_r.min(inner.height.saturating_sub(1));

@@ -1,5 +1,6 @@
 pub mod agent_pane;
 pub mod clip_preview;
+pub mod composer;
 pub mod copy_mode;
 pub mod modals;
 pub mod sidebar;
@@ -34,6 +35,7 @@ pub struct LayoutRects {
     pub tree_area: Rect,
     pub agent_area: Rect,
     pub agent_inner: Rect,
+    pub composer_area: Rect,
     pub divider_x: u16,
 }
 

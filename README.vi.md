@@ -11,7 +11,8 @@ Giao diện TUI độc lập viết bằng Rust (`ratatui` + `portable-pty`) cho
 - **Binary độc lập siêu nhẹ (~2.0 MB PSS khi chờ):** Biên dịch thuần Rust thành 1 file binary duy nhất **`6.7 MB`** (`lto = true`, `strip = true`), bỏ hoàn toàn chuỗi Kitty/Node.js/Kitten (~225 MB trước đây) mà vẫn nhúng trọn vẹn `agy` bên trong PTY.
 - **Giao diện 2 khung trên mọi Terminal / `tmux`:** Sidebar bên trái (mặc định `44` cột, co giãn bằng `Alt+-` / `Alt+=` hoặc kéo chuột ở đường viền) + khung PTY `agy` bên phải. Khi mới mở hiển thị màn hình **Welcome** gọn gàng, không tự spawn `agy` thừa khi chưa chọn hội thoại.
 - **Đồng bộ Desktop `[D]` tức thì & Auto-Import:** Đọc và gộp dữ liệu từ cả DB của CLI lẫn DB của Antigravity Desktop `conversation_summaries.db` (chỉ đọc + cache fingerprint WAL) để các chat `[D]` xuất hiện ngay trong `[All]` (`Alt+s`) và hỗ trợ tự động import vào CLI chỉ bằng `Enter` → `y`.
-- **Theo dõi Context & Model Quotas thời gian thực:** Đọc `transcript(_full).jsonl` + fallback SQLite để vẽ chi tiết token (`Msg`, `Rep`, `Tool`, `Sys`, `Cache`, `Cmp`, `Free`) và bảng quota (`G-Wk`, `G-5h`, `C-Wk`, `C-5h`) kèm đếm ngược và thanh pacing tuần.
+- **Theo dõi Context Orchestrator, Quota live & Thông báo:** Đọc token API thật (`Plan`/`Exec`, thanh 2 tông `Cached`/`Uncached`, `Last +in / out`, `Cmp`) tự nhận diện mọi dòng model Orchestrator + hook `statusLine` live (sáng chấm `●` cả trạng thái `working` của `agy v1.6.x`), đồng bộ **Model Quotas** tức thì sau mỗi turn kèm tự làm mới nền 3 phút & khi hết hạn reset (`Alt+r` thủ công), và chuyển tiếp thông báo terminal (`OSC 9`/`99`/`777`, `BEL`) qua `tmux`.
+- **Khung soạn Prompt Vim nổi (`Alt+i`) & Self-Management CLI:** Soạn prompt dài an toàn với `INSERT`/`NORMAL`/`VISUAL`, lưu nháp riêng từng hội thoại, `Ctrl+s` (Gửi & Giữ), `Alt+Enter` (Gửi & Xóa), chèn đường dẫn thẳng từ `Alt+e`/`Alt+p`; tự quản lý cài đặt ngay bằng `--update`, `--install-version <VER>`, và `--uninstall`.
 - **Hỗ trợ tiếng Việt UTF-8 & Bộ gõ chuẩn:** Soạn thảo an toàn theo grapheme (`unicode-segmentation`), lọc sự kiện `Release` cho `fcitx5`, hỗ trợ đầy đủ `CSI CBT/CHT` tránh đè layout banner, bracketed paste và cuộn chuột SGR.
 - **Thao tác CRUD, Native Portal & Xuất Markdown:** Tạo chat mới (`a` với 4 tùy chọn, hỗ trợ `~`), đổi tên (`r`) ghi atomic vào `.pbtxt` + SQLite, xóa 1 lần tự giải phóng lock (`d`), và xuất Hỏi/Đáp ra `.md` (`e`) qua `ashpd` (`xdg-desktop-portal` + fallback `zenity`).
 - **Vim Copy Mode tích hợp (`Alt+v` / `Alt+[`):** Con trỏ tự do trên toàn bộ 10.000 dòng scrollback, bôi đen vàng `v`/`V`/`Ctrl+v`, tìm kiếm `/` có dấu tiếng Việt (`n`/`N`), copy sạch qua `wl-copy`/`xclip` + **OSC 52**.
@@ -98,10 +99,13 @@ install -Dm755 target/release/agy-tui ~/.local/bin/agy-tui
 ## Cách dùng & Phím tắt
 
 ```sh
-agy-tui              # Mở giao diện TUI 2 khung
-agy-tui --help       # Xem trợ giúp và phím tắt cơ bản
-agy-tui --version    # Xem phiên bản
-agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên terminal
+agy-tui                        # Mở giao diện TUI 2 khung
+agy-tui --help                 # Xem trợ giúp và phím tắt cơ bản
+agy-tui --version              # Xem phiên bản
+agy-tui --check-data           # Kiểm tra dữ liệu SQLite, context & quota trên terminal
+agy-tui --update               # Tự cập nhật lên bản GitHub Release mới nhất (--force để cài lại)
+agy-tui --install-version v0.1.1 # Cài đặt hoặc hạ cấp về đúng tag chỉ định
+agy-tui --uninstall            # Gỡ cài đặt binary (-y/--yes để bỏ qua hỏi xác nhận)
 ```
 
 ### Phím tắt `Alt` toàn cục (Dùng được từ cả 2 khung)
@@ -111,6 +115,7 @@ agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên term
 | `Alt+h` / `Alt+←` | Chuyển focus sang Sidebar trái |
 | `Alt+l` / `Alt+→` | Chuyển focus sang khung Agent phải |
 | `Alt+x` | Đóng phiên chat đang mở về màn Welcome (bật lại preview Context trên Sidebar) |
+| `Alt+i` | Bật/tắt khung soạn prompt Vim nổi ở đáy khung Agent |
 | `Alt+v` / `Alt+[` | Bật/tắt Vim Copy Mode tích hợp |
 | `Alt+e` | Mở portal chọn một hoặc nhiều tệp/ảnh chèn đường dẫn vào `agy` |
 | `Alt+p` | Xem trước ảnh hoặc tệp đang có trong clipboard |
@@ -133,6 +138,17 @@ agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên term
 | `d` | Xóa cuộc trò chuyện CLI đang chọn |
 | `e` | Xuất cuộc trò chuyện (`[D]` hoặc CLI) ra file Markdown Hỏi/Đáp |
 | `q` | Thoát `agy-tui` |
+
+### Khung soạn prompt Vim nổi (`Alt+i`)
+
+| Phím | Chức năng |
+| --- | --- |
+| `Esc` (1 lần) / `i`/`a`/`I`/`A`/`o`/`O` | Chuyển qua lại giữa `NORMAL` và `INSERT` mode |
+| `Esc` (2 lần) hoặc `Alt+i` | Ẩn khung Composer và giữ nguyên bản nháp |
+| `Ctrl+s` *(mọi mode)* | Đưa prompt (+ đường dẫn tệp/ảnh) sang `agy` và **giữ nguyên** nháp |
+| `Alt+Enter` *(mọi mode)* | Đưa prompt sang `agy` và **xóa sạch** nháp (lỡ tay vẫn `Alt+i` → `u` cứu được) |
+| `ggdG` / `ggVG` + `d`, `dd`, `dw`, `yy`, `p`/`P`, `u`/`Ctrl+r` | Đầy đủ thao tác Vim cơ bản, chọn vùng `v`/`V` và Undo/Redo |
+| `Alt+e` / `Alt+p` | Chèn đường dẫn tệp/ảnh thẳng vào vị trí con trỏ nháp (`c` gửi `Ctrl+V` gốc kèm badge `[+N img]`) |
 
 ### Vim Copy Mode (`Alt+v` / `Alt+[`)
 

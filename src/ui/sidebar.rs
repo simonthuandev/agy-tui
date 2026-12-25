@@ -197,7 +197,7 @@ fn shorten_countdown(text: Option<&str>) -> String {
 fn build_context_lines(app: &App, cols: usize, compact: bool) -> Vec<Line<'static>> {
     let ctx = &app.context;
     let known = ctx.available || ctx.is_empty || ctx.used_tokens > 0;
-    let running = ctx.agent_state.as_deref() == Some("running");
+    let running = matches!(ctx.agent_state.as_deref(), Some("running" | "working"));
     let model_display = if running && !ctx.model_label.is_empty() {
         format!("● {}", ctx.model_label)
     } else {
