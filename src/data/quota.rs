@@ -9,10 +9,10 @@ use std::time::Duration;
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use serde::Deserialize;
 
-use crate::data::{run_command_with_timeout, ExecError};
+use crate::data::context::StatusLineSnapshot;
+use crate::data::{parse_timestamp_ms, run_command_with_timeout, ExecError};
 
-#[allow(dead_code)]
-pub const QUOTA_REFRESH_INTERVAL_MS: i64 = 15 * 60_000;
+pub const QUOTA_REFRESH_INTERVAL_MS: i64 = 3 * 60_000;
 pub const QUOTA_SNAPSHOT_MAX_AGE_MS: i64 = 20 * 60_000;
 const WEEKLY_DURATION_MS: i64 = 7 * 86_400 * 1000;
 
@@ -421,6 +421,73 @@ fn is_unsupported_usage_subcommand(stderr: &str) -> bool {
         && lower.contains("usage")
 }
 
+/// Chuyển telemetry `quota` live từ hook `statusLine` (`agy v1.6.x`) sang `QuotaData`.
+pub fn quota_data_from_statusline(
+    snap: &StatusLineSnapshot,
+    now: i64,
+    fallback_plan: Option<&str>,
+) -> Option<QuotaData> {
+    let quota_map = snap.quota.as_ref()?;
+    if quota_map.is_empty() {
+        return None;
+    }
+
+    let mut windows = HashMap::new();
+    for group in QUOTA_GROUPS {
+        for entry in group.entries {
+            if let Some(val) = quota_map.get(entry.bucket) {
+                let fraction = val.remaining_fraction.clamp(0.0, 1.0);
+                let parsed_reset = val
+                    .reset_time
+                    .as_deref()
+                    .map(parse_timestamp_ms)
+                    .filter(|&ms| ms > 0);
+                let reset_time_ms = parsed_reset.or_else(|| {
+                    val.reset_in_seconds
+                        .filter(|&s| s > 0)
+                        .map(|s| now + s * 1000)
+                });
+                windows.insert(
+                    entry.key.to_string(),
+                    QuotaWindow {
+                        fraction,
+                        reset_time_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    let trimmed_plan = snap.plan_tier.trim();
+    let plan = if !trimmed_plan.is_empty() {
+        Some(trimmed_plan.to_string())
+    } else {
+        fallback_plan.map(str::to_string)
+    };
+
+    Some(QuotaData {
+        available: true,
+        status: QuotaStatus::Ok,
+        windows,
+        plan,
+    })
+}
+
+/// Kiểm tra xem có cửa sổ quota đang bị tiêu hao nào đã qua thời điểm reset (+5s đệm) hay không.
+pub fn has_expired_quota_reset(quota: &QuotaData, now: i64) -> bool {
+    if !quota.available {
+        return false;
+    }
+    quota
+        .windows
+        .values()
+        .any(|w| w.fraction < 0.999 && w.reset_time_ms.is_some_and(|ms| now >= ms + 5_000))
+}
+
 /// Gọi `agy usage --json` (timeout mặc định 15s, fallback `agy -p /usage --output-format json`).
 pub fn fetch_agy_quota(executable: Option<&Path>, timeout_ms: u64) -> QuotaData {
     let resolved = match executable {
@@ -792,5 +859,72 @@ mod tests {
         assert_eq!(snap.groups[0].rows[0].short_label, "G·Wk");
         assert_eq!(snap.groups[0].rows[0].percentage, "87%");
         assert_eq!(snap.groups[0].rows[1].percentage, "—");
+    }
+
+    #[test]
+    fn converts_statusline_quota_and_detects_expired_reset_window() {
+        use crate::data::context::StatusLineQuotaEntry;
+
+        let now = parse_timestamp_ms("2026-12-25T10:00:00Z");
+        let mut qmap = HashMap::new();
+        qmap.insert(
+            "gemini-weekly".into(),
+            StatusLineQuotaEntry {
+                remaining_fraction: 0.9046,
+                reset_time: Some("2027-01-01T06:43:54Z".into()),
+                reset_in_seconds: Some(593_825),
+            },
+        );
+        qmap.insert(
+            "gemini-5h".into(),
+            StatusLineQuotaEntry {
+                remaining_fraction: 0.9213,
+                reset_time: None,
+                reset_in_seconds: Some(600),
+            },
+        );
+        qmap.insert(
+            "3p-weekly".into(),
+            StatusLineQuotaEntry {
+                remaining_fraction: 1.0,
+                reset_time: Some("2026-12-25T09:00:00Z".into()),
+                reset_in_seconds: None,
+            },
+        );
+        qmap.insert(
+            "3p-5h".into(),
+            StatusLineQuotaEntry {
+                remaining_fraction: 1.2,
+                reset_time: None,
+                reset_in_seconds: None,
+            },
+        );
+        let snap = StatusLineSnapshot {
+            plan_tier: "Google AI Pro".into(),
+            quota: Some(qmap),
+            ..Default::default()
+        };
+
+        let converted = quota_data_from_statusline(&snap, now, Some("Fallback")).unwrap();
+        assert!(converted.available);
+        assert_eq!(converted.status, QuotaStatus::Ok);
+        assert_eq!(converted.plan.as_deref(), Some("Google AI Pro"));
+        assert!((converted.windows["geminiWeekly"].fraction - 0.9046).abs() < 1e-6);
+        assert_eq!(
+            converted.windows["geminiWeekly"].reset_time_ms,
+            Some(parse_timestamp_ms("2027-01-01T06:43:54Z"))
+        );
+        assert_eq!(
+            converted.windows["gemini5h"].reset_time_ms,
+            Some(now + 600_000)
+        );
+        assert!((converted.windows["claudeWeekly"].fraction - 1.0).abs() < 1e-6);
+        assert!((converted.windows["claude5h"].fraction - 1.0).abs() < 1e-6);
+
+        // Chưa hết hạn: 3p-weekly đã qua reset nhưng fraction == 1.0 nên không trigger
+        assert!(!has_expired_quota_reset(&converted, now));
+        // Đúng mốc +4s -> chưa trigger; +5s -> trigger
+        assert!(!has_expired_quota_reset(&converted, now + 604_000));
+        assert!(has_expired_quota_reset(&converted, now + 605_000));
     }
 }

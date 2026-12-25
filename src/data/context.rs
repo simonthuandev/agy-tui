@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str;
@@ -71,12 +71,22 @@ pub struct StatusLineContextWindow {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct StatusLineQuotaEntry {
+    pub remaining_fraction: f64,
+    pub reset_time: Option<String>,
+    pub reset_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct StatusLineSnapshot {
     pub conversation_id: String,
     pub session_id: String,
     pub agent_state: String,
     pub model: Option<StatusLineModel>,
     pub context_window: Option<StatusLineContextWindow>,
+    pub quota: Option<HashMap<String, StatusLineQuotaEntry>>,
+    pub plan_tier: String,
 }
 
 pub fn read_statusline_snapshot(path: &Path) -> Option<StatusLineSnapshot> {
@@ -400,14 +410,61 @@ pub fn compact_tokens(value: u64, precise: bool) -> String {
     )
 }
 
-fn is_executor_model(slug: &str) -> bool {
-    !slug.is_empty()
-        && !slug.contains("orchestrator")
-        && (slug.contains("hydrogen") || slug.contains("flash"))
+fn model_family(slug: &str) -> String {
+    let lower = slug.to_ascii_lowercase();
+    let mut parts: Vec<&str> = lower.split('-').filter(|p| !p.is_empty()).collect();
+    while let Some(&last) = parts.last() {
+        if matches!(
+            last,
+            "low" | "medium" | "high" | "xhigh" | "max" | "extra" | "tiered" | "preview"
+        ) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        lower
+    } else {
+        parts.join("-")
+    }
 }
 
-fn is_planner_model(slug: &str) -> bool {
-    !slug.is_empty() && !is_executor_model(slug)
+fn is_known_executor_family(family: &str) -> bool {
+    !family.is_empty()
+        && !family.contains("orchestrator")
+        && (family.contains("hydrogen")
+            || family.contains("helium")
+            || family.contains("flash")
+            || family.contains("worker"))
+}
+
+fn orchestrator_planner_hint(meta: &str) -> Option<String> {
+    let lower = meta.to_ascii_lowercase();
+    if !lower.contains("orchestrator") {
+        return None;
+    }
+    if let Some(start) = lower.find('(') {
+        if let Some(end_rel) = lower[start + 1..].find(')') {
+            let inside = lower[start + 1..start + 1 + end_rel].trim();
+            if let Some(word) = inside
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .find(|w| !w.is_empty())
+            {
+                return Some(word.to_string());
+            }
+        }
+    }
+    if let Some(pos) = lower.find("orchestrator-") {
+        let rest = &lower[pos + "orchestrator-".len()..];
+        if let Some(tok) = rest
+            .split('-')
+            .find(|t| !t.is_empty() && !matches!(*t, "low" | "medium" | "high" | "xhigh" | "max"))
+        {
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
 /// Rút gọn tên dòng model cho phần tóm tắt `Plan / Exec`.
@@ -425,6 +482,9 @@ pub fn short_model_tag(slug: &str) -> String {
     if lower.contains("hydrogen") {
         return "Hyd".to_string();
     }
+    if lower.contains("helium") {
+        return "Hel".to_string();
+    }
     if lower.contains("flash") {
         return "Flash".to_string();
     }
@@ -439,7 +499,24 @@ pub fn short_model_tag(slug: &str) -> String {
     }
     for part in lower.split('-') {
         if !part.is_empty()
-            && !matches!(part, "gemini" | "claude" | "gpt" | "pro")
+            && !matches!(
+                part,
+                "gemini"
+                    | "claude"
+                    | "gpt"
+                    | "pro"
+                    | "orchestrator"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "extra"
+                    | "tiered"
+                    | "preview"
+                    | "worker"
+                    | "agy"
+            )
             && !part.chars().all(|c| c.is_ascii_digit() || c == '.')
         {
             let mut chars = part.chars();
@@ -466,9 +543,16 @@ impl ContextSummary {
             if !name.is_empty() {
                 self.model_label = model_label(name);
                 if self.model.is_empty() {
-                    self.model = model_slug(name);
+                    let slug_src = if !m.id.is_empty() {
+                        m.id.as_str()
+                    } else {
+                        m.display_name.as_str()
+                    };
+                    self.model = model_slug(slug_src);
                 }
-                if name.to_ascii_lowercase().contains("orchestrator") {
+                if m.display_name.to_ascii_lowercase().contains("orchestrator")
+                    || m.id.to_ascii_lowercase().contains("orchestrator")
+                {
                     self.is_orchestrator = true;
                 }
             }
@@ -934,13 +1018,17 @@ pub fn summarize_steps(
     selected: &str,
     updated_at_ms: i64,
 ) -> ContextSummary {
-    let mut last_prompt_by_model: HashMap<String, u64> = HashMap::new();
-    let mut last_planner: Option<(String, u64, u64, u64)> = None;
-    let mut last_executor: Option<(String, u64, u64, u64)> = None;
-    let mut first_exec_after_planner: Option<u64> = None;
-    let mut last_exec_after_planner: Option<(u64, u64)> = None;
-    let mut latest_any: Option<(String, u64, u64, u64)> = None;
-    let mut latest_step: Option<&StepRecord> = None;
+    struct WindowResponse<'a> {
+        slug: String,
+        family: String,
+        prompt: u64,
+        out: u64,
+        cache: u64,
+        step: &'a StepRecord,
+    }
+
+    let mut active_responses: Vec<WindowResponse<'_>> = Vec::new();
+    let mut last_prompt_by_family: HashMap<String, u64> = HashMap::new();
     let mut pending_checkpoint = false;
     let mut pre_planner_est: u64 = 0;
     let mut compaction_count: u64 = 0;
@@ -948,13 +1036,8 @@ pub fn summarize_steps(
     for step in steps {
         if step.step_type == "CHECKPOINT" {
             compaction_count += 1;
-            last_prompt_by_model.clear();
-            last_planner = None;
-            last_executor = None;
-            first_exec_after_planner = None;
-            last_exec_after_planner = None;
-            latest_any = None;
-            latest_step = None;
+            active_responses.clear();
+            last_prompt_by_family.clear();
             pre_planner_est = 0;
             pending_checkpoint = true;
             continue;
@@ -968,46 +1051,36 @@ pub fn summarize_steps(
             let out = step.output_tokens.unwrap_or(0);
             let cache = step.cache_read_tokens.unwrap_or(0);
             let slug = step.model.as_deref().map(model_slug).unwrap_or_default();
+            let family = model_family(&slug);
 
-            // Chỉ coi là auto-compact ngầm khi CÙNG một model tụt sâu (>12% và >5k),
-            // tránh nhận nhầm lúc Orchestrator chuyển qua lại Neon <-> Hydrogen.
+            // Chỉ coi là auto-compact ngầm khi CÙNG một dòng model tụt sâu (>45% và >50k),
+            // tránh đếm nhầm khi resume chat cũ bị server trim nhẹ (~15–20%) hoặc đổi model.
             if !pending_checkpoint {
-                if let Some(&prev_prompt) = last_prompt_by_model.get(&slug) {
-                    let threshold = 5000_f64.max(prev_prompt as f64 * 0.12);
+                if let Some(&prev_prompt) = last_prompt_by_family.get(&family) {
+                    let threshold = 50_000_f64.max(prev_prompt as f64 * 0.45);
                     if prev_prompt > prompt && ((prev_prompt - prompt) as f64) > threshold {
                         compaction_count += 1;
-                        last_prompt_by_model.clear();
-                        last_planner = None;
-                        last_executor = None;
-                        first_exec_after_planner = None;
-                        last_exec_after_planner = None;
+                        active_responses.clear();
+                        last_prompt_by_family.clear();
                     }
                 }
             }
 
             pending_checkpoint = false;
-            last_prompt_by_model.insert(slug.clone(), prompt);
-            latest_any = Some((slug.clone(), prompt, out, cache));
-            latest_step = Some(step);
             pre_planner_est = 0;
-
-            if is_planner_model(&slug) {
-                last_planner = Some((slug, prompt, out, cache));
-                first_exec_after_planner = None;
-                last_exec_after_planner = None;
-            } else if is_executor_model(&slug) {
-                last_executor = Some((slug, prompt, out, cache));
-                if last_planner.is_some() {
-                    if first_exec_after_planner.is_none() {
-                        first_exec_after_planner = Some(prompt);
-                    }
-                    last_exec_after_planner = Some((prompt, out));
-                }
-            }
+            last_prompt_by_family.insert(family.clone(), prompt);
+            active_responses.push(WindowResponse {
+                slug,
+                family,
+                prompt,
+                out,
+                cache,
+                step,
+            });
             continue;
         }
 
-        if latest_any.is_none() {
+        if active_responses.is_empty() {
             pre_planner_est += step.estimated_tokens.unwrap_or(0);
         }
     }
@@ -1019,46 +1092,131 @@ pub fn summarize_steps(
         .or_else(|| (!selected.is_empty()).then_some(selected))
         .unwrap_or("");
     let meta_is_orchestrator = meta_model_raw.to_ascii_lowercase().contains("orchestrator");
-    let is_orchestrator =
-        (last_planner.is_some() && last_executor.is_some()) || meta_is_orchestrator;
+
+    // Gom các họ model xuất hiện trong cửa sổ hiện tại theo thứ tự lần đầu xuất hiện.
+    let mut distinct_families: Vec<(String, usize)> = Vec::new();
+    let mut family_index_map: HashMap<String, usize> = HashMap::new();
+    let mut has_alternation = false;
+    let mut prev_family: Option<&str> = None;
+    let mut finished_families: HashSet<String> = HashSet::new();
+
+    for (idx, resp) in active_responses.iter().enumerate() {
+        if resp.family.is_empty() {
+            continue;
+        }
+        if let Some(&pos) = family_index_map.get(&resp.family) {
+            distinct_families[pos].1 = idx;
+        } else {
+            family_index_map.insert(resp.family.clone(), distinct_families.len());
+            distinct_families.push((resp.family.clone(), idx));
+        }
+
+        if let Some(prev) = prev_family {
+            if prev != resp.family.as_str() {
+                finished_families.insert(prev.to_string());
+                if finished_families.contains(&resp.family) {
+                    has_alternation = true;
+                }
+            }
+        }
+        prev_family = Some(&resp.family);
+    }
+
+    let is_multi_model_orchestrator = distinct_families.len() >= 2
+        && (meta_is_orchestrator
+            || has_alternation
+            || distinct_families
+                .iter()
+                .any(|(f, _)| is_known_executor_family(f)));
+    let is_orchestrator = is_multi_model_orchestrator || meta_is_orchestrator;
 
     let mut planner_tokens = 0u64;
     let mut executor_tokens = 0u64;
     let mut planner_short = String::new();
     let mut executor_short = String::new();
+    let mut planner_slug: Option<String> = None;
 
-    let used_tokens = if let Some((ref p_slug, p_prompt, p_out, _)) = last_planner {
-        if let Some((ref e_slug, e_prompt, e_out, _)) = last_executor {
-            let exec_delta = match (first_exec_after_planner, last_exec_after_planner) {
-                (Some(first_p), Some((last_p, last_o))) => {
-                    (last_p + last_o).saturating_sub(first_p)
+    let used_tokens = if is_multi_model_orchestrator {
+        let hint = orchestrator_planner_hint(meta_model_raw);
+        let planner_family = hint
+            .as_deref()
+            .and_then(|h| {
+                distinct_families
+                    .iter()
+                    .find(|(f, _)| f.contains(h))
+                    .map(|(f, _)| f.clone())
+            })
+            .or_else(|| {
+                distinct_families
+                    .iter()
+                    .find(|(f, _)| !is_known_executor_family(f))
+                    .map(|(f, _)| f.clone())
+            })
+            .unwrap_or_else(|| distinct_families[0].0.clone());
+
+        let executor_family = distinct_families
+            .iter()
+            .filter(|(f, _)| f != &planner_family)
+            .max_by_key(|(_, last_idx)| *last_idx)
+            .map(|(f, _)| f.clone())
+            .expect("distinct_families has at least 2 entries");
+
+        let last_planner_idx = active_responses
+            .iter()
+            .rposition(|r| r.family == planner_family)
+            .expect("planner family exists in active_responses");
+        let last_executor_idx = active_responses
+            .iter()
+            .rposition(|r| r.family == executor_family)
+            .expect("executor family exists in active_responses");
+
+        let lp = &active_responses[last_planner_idx];
+        let le = &active_responses[last_executor_idx];
+
+        let mut first_exec_after: Option<u64> = None;
+        let mut last_exec_after: Option<(u64, u64)> = None;
+        for r in &active_responses[(last_planner_idx + 1)..] {
+            if r.family == executor_family {
+                if first_exec_after.is_none() {
+                    first_exec_after = Some(r.prompt);
                 }
-                _ => 0,
-            };
-            planner_tokens = p_prompt + p_out + exec_delta;
-            executor_tokens = e_prompt + e_out;
-            planner_short = short_model_tag(p_slug);
-            executor_short = short_model_tag(e_slug);
-            planner_tokens
-        } else {
-            planner_tokens = p_prompt + p_out;
-            planner_short = short_model_tag(p_slug);
-            planner_tokens
+                last_exec_after = Some((r.prompt, r.out));
+            }
         }
-    } else if let Some((_, prompt, out, _)) = latest_any {
-        prompt + out
+        let exec_delta = match (first_exec_after, last_exec_after) {
+            (Some(first_p), Some((last_p, last_o))) => (last_p + last_o).saturating_sub(first_p),
+            _ => 0,
+        };
+
+        planner_tokens = lp.prompt + lp.out + exec_delta;
+        executor_tokens = le.prompt + le.out;
+        planner_short = short_model_tag(&lp.slug);
+        executor_short = short_model_tag(&le.slug);
+        planner_slug = Some(lp.slug.clone());
+        planner_tokens
+    } else if let Some(last) = active_responses.last() {
+        let total = last.prompt + last.out;
+        if meta_is_orchestrator {
+            planner_tokens = total;
+            planner_short = short_model_tag(&last.slug);
+            planner_slug = Some(last.slug.clone());
+        }
+        total
     } else {
         pre_planner_est
     };
 
+    let latest_resp = active_responses.last();
+    let latest_step = latest_resp.map(|r| r.step);
+
     let (cache_read_tokens, cache_hit_rate, last_input_tokens, last_output_tokens) =
         if !pending_checkpoint {
-            if let Some((_, prompt, out, cache)) = latest_any {
+            if let Some(last) = latest_resp {
                 (
-                    cache,
-                    ratio(cache, prompt),
-                    prompt.saturating_sub(cache),
-                    out,
+                    last.cache,
+                    ratio(last.cache, last.prompt),
+                    last.prompt.saturating_sub(last.cache),
+                    last.out,
                 )
             } else {
                 (0, 0.0, 0, 0)
@@ -1079,16 +1237,10 @@ pub fn summarize_steps(
         .clone()
         .filter(|s| !s.is_empty())
         .or_else(|| (!selected.is_empty()).then(|| selected.to_string()))
+        .or_else(|| planner_slug.filter(|s| !s.is_empty()))
         .or_else(|| {
-            last_planner
-                .as_ref()
-                .map(|(s, _, _, _)| s.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            latest_any
-                .as_ref()
-                .map(|(s, _, _, _)| s.clone())
+            latest_resp
+                .map(|r| r.slug.clone())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_default();
@@ -1551,6 +1703,262 @@ mod tests {
         assert_eq!(summary.cache_read_tokens, 47_500);
         assert_eq!(summary.last_input_tokens, 2_500);
         assert_eq!(summary.last_output_tokens, 600);
+    }
+
+    #[test]
+    fn orchestrator_auto_detects_helium_and_unknown_future_codenames() {
+        // Case 1: Hydrogen cũ + Helium mới trong cùng cửa sổ -> lấy executor gần nhất là Hel
+        let helium_steps = vec![
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(400_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(500),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-hydrogen-xhigh".into()),
+                input_tokens: Some(360_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(300),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(2_000),
+                cache_read_tokens: Some(420_000),
+                output_tokens: Some(800),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-helium-high".into()),
+                input_tokens: Some(380_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(400),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-helium-high".into()),
+                input_tokens: Some(3_000),
+                cache_read_tokens: Some(379_500),
+                output_tokens: Some(1_100),
+                ..Default::default()
+            },
+        ];
+
+        let summary_hel = summarize_steps(
+            &helium_steps,
+            Some("hel"),
+            true,
+            &DatabaseMeta {
+                model: Some("gemini-pro-orchestrator-neon".into()),
+                limit: 512_000,
+                retry: false,
+            },
+            "",
+            123,
+        );
+        assert_eq!(summary_hel.compaction_count, 0);
+        assert!(summary_hel.is_orchestrator);
+        assert_eq!(summary_hel.planner_short, "Neon");
+        assert_eq!(summary_hel.executor_short, "Hel");
+        assert_eq!(summary_hel.model_label, "Orchestrator (Neon)");
+        // exec_delta = (382_500 + 1_100) - 380_000 = 3_600
+        assert_eq!(summary_hel.used_tokens, 422_000 + 800 + 3_600);
+        assert_eq!(summary_hel.executor_tokens, 383_600);
+
+        // Case 2a: Model tương lai hoàn toàn chưa có trong code (gemini-5-lithium-high) với metadata
+        let future_steps = vec![
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(250_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(500),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-5-lithium-high".into()),
+                input_tokens: Some(210_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(300),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(255_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(600),
+                ..Default::default()
+            },
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-5-lithium-high".into()),
+                input_tokens: Some(220_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(900),
+                ..Default::default()
+            },
+        ];
+
+        let summary_meta = summarize_steps(
+            &future_steps,
+            Some("fut-meta"),
+            true,
+            &DatabaseMeta {
+                model: Some("Orchestrator (Neon)".into()),
+                limit: 512_000,
+                retry: false,
+            },
+            "",
+            124,
+        );
+        assert!(summary_meta.is_orchestrator);
+        assert_eq!(summary_meta.planner_short, "Neon");
+        assert_eq!(summary_meta.executor_short, "Lithium");
+        assert_eq!(summary_meta.used_tokens, 255_600 + 900);
+
+        // Case 2b: Không có metadata nhưng luân phiên neon -> lithium -> neon -> lithium
+        let summary_no_meta = summarize_steps(
+            &future_steps,
+            Some("fut-alt"),
+            true,
+            &DatabaseMeta::default(),
+            "",
+            125,
+        );
+        assert!(summary_no_meta.is_orchestrator);
+        assert_eq!(summary_no_meta.planner_short, "Neon");
+        assert_eq!(summary_no_meta.executor_short, "Lithium");
+        assert_eq!(summary_no_meta.used_tokens, 255_600 + 900);
+    }
+
+    #[test]
+    fn resume_trim_drop_under_45_percent_does_not_fake_compaction() {
+        let trim_steps = vec![
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(410_509),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(500),
+                ..Default::default()
+            },
+            // Tụt ~17.5% sau khi resume chat cũ -> KHÔNG được coi là auto-compact
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(338_856),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(400),
+                ..Default::default()
+            },
+        ];
+        let trimmed = summarize_steps(
+            &trim_steps,
+            Some("trim"),
+            true,
+            &DatabaseMeta::default(),
+            "",
+            1,
+        );
+        assert_eq!(trimmed.compaction_count, 0);
+
+        let real_compact_steps = vec![
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(500_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(500),
+                ..Default::default()
+            },
+            // Tụt 92.6% mà không có CHECKPOINT -> Đếm là 1 lần compact ngầm
+            StepRecord {
+                step_type: "PLANNER_RESPONSE".into(),
+                model: Some("gemini-4-neon-high".into()),
+                input_tokens: Some(37_000),
+                cache_read_tokens: Some(0),
+                output_tokens: Some(300),
+                ..Default::default()
+            },
+        ];
+        let compacted = summarize_steps(
+            &real_compact_steps,
+            Some("cmp"),
+            true,
+            &DatabaseMeta::default(),
+            "",
+            2,
+        );
+        assert_eq!(compacted.compaction_count, 1);
+    }
+
+    #[test]
+    fn statusline_parses_v1_6_4_working_state_and_live_quota() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sl_v164.json");
+        let raw = r#"{
+            "conversation_id": "5273e3c7-2c91-4983-bdc8-0c085ec346c9",
+            "model": {
+                "id": "gemini-pro-orchestrator-neon",
+                "display_name": "Orchestrator (Neon)"
+            },
+            "version": "1.6.4",
+            "context_window": {
+                "total_input_tokens": 583318,
+                "total_output_tokens": 1295207,
+                "context_window_size": 1048576,
+                "used_percentage": 113.92929687499999,
+                "remaining_percentage": -13.929296874999991,
+                "current_usage": {
+                    "input_tokens": 497864,
+                    "output_tokens": 1073,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                }
+            },
+            "quota": {
+                "3p-5h": { "remaining_fraction": 1 },
+                "3p-weekly": { "remaining_fraction": 1 },
+                "gemini-5h": { "remaining_fraction": 0.9213062, "reset_time": "2026-12-25T13:57:13Z", "reset_in_seconds": 15024 },
+                "gemini-weekly": { "remaining_fraction": 0.904603, "reset_time": "2027-01-01T06:43:54Z", "reset_in_seconds": 593825 }
+            },
+            "agent_state": "working",
+            "plan_tier": "Google AI Pro"
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let snap = read_statusline_snapshot(&path).unwrap();
+        assert_eq!(snap.agent_state, "working");
+        assert_eq!(snap.plan_tier, "Google AI Pro");
+        let q = snap.quota.as_ref().unwrap();
+        assert_eq!(q.len(), 4);
+        assert!((q["gemini-5h"].remaining_fraction - 0.9213062).abs() < 1e-6);
+        assert_eq!(q["gemini-5h"].reset_in_seconds, Some(15024));
+
+        let mut summary = summarize_steps(
+            &[],
+            Some("5273e3c7-2c91-4983-bdc8-0c085ec346c9"),
+            true,
+            &DatabaseMeta::default(),
+            "",
+            0,
+        );
+        summary.apply_statusline(&snap);
+        assert_eq!(summary.agent_state.as_deref(), Some("working"));
+        assert_eq!(summary.model, "gemini-pro-orchestrator-neon");
+        assert_eq!(summary.model_label, "Orchestrator (Neon)");
+        assert!(summary.is_orchestrator);
+        assert_eq!(summary.context_limit, 512_000);
+        assert_eq!(summary.used_tokens, 498_937);
     }
 
     #[test]

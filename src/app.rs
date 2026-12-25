@@ -31,7 +31,8 @@ use crate::data::conversations::{
 };
 use crate::data::export::export_conversation;
 use crate::data::quota::{
-    fetch_agy_quota, resolve_agy_executable, QuotaData, QUOTA_REFRESH_INTERVAL_MS,
+    fetch_agy_quota, has_expired_quota_reset, quota_data_from_statusline, resolve_agy_executable,
+    QuotaData, QUOTA_REFRESH_INTERVAL_MS,
 };
 use crate::data::{file_fingerprint, is_valid_id, now_ms};
 use crate::keymap::{
@@ -259,6 +260,19 @@ impl App {
         self.refresh_context();
     }
 
+    fn apply_live_quota_from_statusline(&mut self, snap: &StatusLineSnapshot) -> bool {
+        let now = now_ms();
+        let fallback_plan = self.effective_quota().plan.clone();
+        let Some(live_q) = quota_data_from_statusline(snap, now, fallback_plan.as_deref()) else {
+            return false;
+        };
+        self.last_available_quota = Some(live_q.clone());
+        self.quota_data = live_q;
+        self.quota_updated_at = now;
+        self.last_quota_fetch = Instant::now();
+        true
+    }
+
     /// Đọc snapshot `statusLine` live của phiên PTY đang chạy kèm cache theo `mtime:size`.
     fn read_live_statusline(&mut self) -> (Option<StatusLineSnapshot>, bool) {
         let Some(path) = self
@@ -281,6 +295,7 @@ impl App {
             return (None, false);
         };
         self.statusline_cache = Some((fp, snap.clone()));
+        self.apply_live_quota_from_statusline(&snap);
         (Some(snap), true)
     }
 
@@ -1633,10 +1648,11 @@ impl App {
             changed = true;
         }
 
-        if !self.quota_refreshing
-            && self.last_quota_fetch.elapsed()
-                >= Duration::from_millis(QUOTA_REFRESH_INTERVAL_MS as u64)
-        {
+        let quota_due = self.last_quota_fetch.elapsed()
+            >= Duration::from_millis(QUOTA_REFRESH_INTERVAL_MS as u64);
+        let quota_expired_due = has_expired_quota_reset(self.effective_quota(), now_ms())
+            && self.last_quota_fetch.elapsed() >= Duration::from_secs(45);
+        if !self.quota_refreshing && (quota_due || quota_expired_due) {
             self.trigger_quota_refresh();
             changed = true;
         }
