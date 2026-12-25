@@ -98,10 +98,13 @@ install -Dm755 target/release/agy-tui ~/.local/bin/agy-tui
 ## Usage & Keybindings
 
 ```sh
-agy-tui              # Launch interactive 2-pane TUI
-agy-tui --help       # Print options and keybinding summary
-agy-tui --version    # Print version
-agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
+agy-tui                        # Launch interactive 2-pane TUI
+agy-tui --help                 # Print options and keybinding summary
+agy-tui --version              # Print version
+agy-tui --check-data           # Inspect SQLite conversations, context, and quota from CLI
+agy-tui --update               # Update to latest GitHub release (add --force to reinstall)
+agy-tui --install-version v0.1.1 # Install or downgrade to a specific release tag
+agy-tui --uninstall            # Remove installed binary (add -y/--yes to skip prompt)
 ```
 
 ### Global `Alt` Shortcuts (Work from Both Sidebar & Agent Pane)
@@ -111,6 +114,7 @@ agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
 | `Alt+h` / `Alt+←` | Focus left Sidebar |
 | `Alt+l` / `Alt+→` | Focus right Agent pane |
 | `Alt+x` | Close active chat (back to Welcome & restore Sidebar Context preview) |
+| `Alt+i` | Toggle floating bottom Vim prompt composer |
 | `Alt+v` / `Alt+[` | Toggle built-in Vim Copy Mode |
 | `Alt+e` | Pick one or more files/images via desktop portal |
 | `Alt+p` | Preview clipboard image or copied files (`Enter` insert path, `c` native `Ctrl+V`) |
@@ -133,6 +137,17 @@ agy-tui --check-data # Inspect SQLite conversations, context, and quota from CLI
 | `d` | Delete selected CLI conversation |
 | `e` | Export selected conversation (`[D]` or CLI) to Markdown Q&A |
 | `q` | Quit `agy-tui` |
+
+### Floating Vim Prompt Composer (`Alt+i`)
+
+| Key | Action |
+| --- | --- |
+| `Esc` (once) / `i`/`a`/`I`/`A`/`o`/`O` | Switch between `NORMAL` and `INSERT` modes |
+| `Esc` (twice) or `Alt+i` | Hide Composer and keep the current draft |
+| `Ctrl+s` *(any mode)* | Send prompt (+ file/image paths) to `agy` and **keep** draft |
+| `Alt+Enter` *(any mode)* | Send prompt to `agy` and **clear** draft (recoverable via `u`) |
+| `ggdG` / `ggVG` + `d`, `dd`, `dw`, `yy`, `p`/`P`, `u`/`Ctrl+r` | Standard Vim editing, Visual selection (`v`/`V`), and Undo/Redo |
+| `Alt+e` / `Alt+p` | Insert file/image paths straight into Composer cursor (`c` attaches native `Ctrl+V` with `[+N img]` badge) |
 
 ### Built-in Vim Copy Mode (`Alt+v` / `Alt+[`)
 

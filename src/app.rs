@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -44,6 +44,7 @@ use crate::pty::{encode_key_event, encode_mouse_event, encode_paste};
 use crate::system::clipboard::{self, ClipboardContent};
 use crate::system::portal::{self, PortalOutcome};
 use crate::ui::clip_preview::{ClipPreviewOutcome, ClipPreviewState};
+use crate::ui::composer::{ComposerOutcome, ComposerState};
 use crate::ui::copy_mode::{CopyModeState, CopyOutcome};
 use crate::ui::modals::ModalState;
 use crate::ui::sidebar::{flatten_tree, SidebarRow};
@@ -98,6 +99,9 @@ pub struct App {
     pub layout: LayoutRects,
     pub pty_session: Option<PtySession>,
     statusline_cache: Option<(String, StatusLineSnapshot)>,
+    pub composer_open: bool,
+    pub composer: ComposerState,
+    composer_drafts: HashMap<String, ComposerState>,
     pub copy_mode: Option<CopyModeState>,
     image_picker: Picker,
     pub clip_preview: Option<ClipPreviewState>,
@@ -152,6 +156,9 @@ impl App {
             layout: LayoutRects::default(),
             pty_session: None,
             statusline_cache: None,
+            composer_open: false,
+            composer: ComposerState::new(),
+            composer_drafts: HashMap::new(),
             copy_mode: None,
             image_picker: Picker::halfblocks(),
             clip_preview: None,
@@ -338,13 +345,50 @@ impl App {
         }
     }
 
+    fn active_draft_key(&self) -> Option<String> {
+        self.active_conv_id
+            .clone()
+            .or_else(|| self.pty_session.as_ref().map(|_| "__new__".to_string()))
+    }
+
+    fn save_current_draft(&mut self) {
+        let Some(key) = self.active_draft_key() else {
+            return;
+        };
+        if self.composer.is_empty() {
+            self.composer_drafts.remove(&key);
+        } else {
+            self.composer_drafts.insert(key, self.composer.clone());
+        }
+    }
+
+    fn load_draft_for(&mut self, key: &str) {
+        self.composer = self
+            .composer_drafts
+            .get(key)
+            .cloned()
+            .unwrap_or_else(ComposerState::new);
+        self.composer_open = false;
+    }
+
+    fn migrate_new_draft_to(&mut self, new_id: &str) {
+        if let Some(draft) = self.composer_drafts.remove("__new__") {
+            self.composer_drafts
+                .entry(new_id.to_string())
+                .or_insert(draft);
+        }
+    }
+
     pub fn close_pty_session(&mut self) {
+        self.save_current_draft();
         if let Some(ref mut session) = self.pty_session {
             self.pending_passthrough.extend(session.take_passthrough());
             session.shutdown();
         }
         self.pty_session = None;
         self.statusline_cache = None;
+        self.composer_open = false;
+        self.composer = ComposerState::new();
         self.copy_mode = None;
         self.active_conv_id = None;
         self.importing_desktop_id = None;
@@ -359,6 +403,7 @@ impl App {
             Ok(session) => {
                 self.pty_session = Some(session);
                 self.active_conv_id = Some(conv_id.to_string());
+                self.load_draft_for(conv_id);
                 self.focus = Focus::Agent;
                 self.refresh_context();
             }
@@ -375,6 +420,8 @@ impl App {
             Ok(session) => {
                 self.pty_session = Some(session);
                 self.active_conv_id = None;
+                self.composer = ComposerState::new();
+                self.composer_open = false;
                 self.tracking_new_session = true;
                 self.focus = Focus::Agent;
                 self.refresh_context();
@@ -596,6 +643,34 @@ impl App {
         }
     }
 
+    fn inject_composer_prompt_to_pty(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if !text.contains('\n') {
+            return self.inject_raw_text_to_pty(text);
+        }
+        let Some(ref mut session) = self.pty_session else {
+            return false;
+        };
+        let bracketed = session
+            .terminal()
+            .lock()
+            .map(|vt| vt.bracketed_paste())
+            .unwrap_or(true);
+        let bytes = if bracketed {
+            encode_paste(text, true)
+        } else {
+            text.replace('\n', "\x1b\r").into_bytes()
+        };
+        if session.write_bytes(&bytes).is_ok() {
+            self.focus = Focus::Agent;
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_clip_preview_key(&mut self, key_event: KeyEvent) {
         let Some(outcome) = self
             .clip_preview
@@ -624,7 +699,11 @@ impl App {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("image");
-                        if self.inject_raw_text_to_pty(&prompt_text) {
+                        if self.composer_open {
+                            self.composer.insert_text(&prompt_text);
+                            self.focus = Focus::Agent;
+                            self.flash_status(format!("Inserted {name} into draft"));
+                        } else if self.inject_raw_text_to_pty(&prompt_text) {
                             self.flash_status(format!("Inserted {name}"));
                         } else {
                             self.flash_status(format!(
@@ -643,7 +722,15 @@ impl App {
                 if let Some(ref mut session) = self.pty_session {
                     if session.write_bytes(b"\x16").is_ok() {
                         self.focus = Focus::Agent;
-                        self.flash_status("Sent Ctrl+V to agy");
+                        if self.composer_open {
+                            self.composer.native_images += 1;
+                            self.flash_status(format!(
+                                "Attached clipboard image to agy (+{})",
+                                self.composer.native_images
+                            ));
+                        } else {
+                            self.flash_status("Sent Ctrl+V to agy");
+                        }
                     } else {
                         self.flash_status("Failed to write Ctrl+V to agy");
                     }
@@ -657,6 +744,10 @@ impl App {
                 let prompt_text = clipboard::format_paths_for_prompt(&paths);
                 if prompt_text.is_empty() {
                     self.flash_status("No valid paths to insert");
+                } else if self.composer_open {
+                    self.composer.insert_text(&prompt_text);
+                    self.focus = Focus::Agent;
+                    self.flash_status(format!("Inserted {count} path(s) into draft"));
                 } else if self.inject_raw_text_to_pty(&prompt_text) {
                     self.flash_status(format!("Inserted {count} path(s)"));
                 } else {
@@ -826,7 +917,10 @@ impl App {
             {
                 if matches!(
                     act,
-                    Action::FocusSidebar | Action::ToggleCopyMode | Action::CloseSession
+                    Action::FocusSidebar
+                        | Action::ToggleComposer
+                        | Action::ToggleCopyMode
+                        | Action::CloseSession
                 ) {
                     self.handle_action(act);
                     return;
@@ -845,6 +939,63 @@ impl App {
                         let chars = text.chars().count();
                         let suffix = if sys_ok { "" } else { " (OSC 52)" };
                         self.flash_status(format!("Copied {chars} chars ({lines} lines){suffix}"));
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.focus == Focus::Agent && self.composer_open {
+            if let KeyOutcome::Action(act) =
+                map_key_event(key_event, self.focus, false, self.pty_session.is_some())
+            {
+                if matches!(
+                    act,
+                    Action::FocusSidebar
+                        | Action::FocusAgent
+                        | Action::CloseSession
+                        | Action::ToggleComposer
+                        | Action::ToggleCopyMode
+                        | Action::PickFiles
+                        | Action::PreviewClipboard
+                        | Action::ToggleScope
+                        | Action::RefreshAll
+                        | Action::ShrinkSidebar
+                        | Action::GrowSidebar
+                ) {
+                    self.handle_action(act);
+                    return;
+                }
+            }
+            match self.composer.handle_key(key_event) {
+                ComposerOutcome::Stay => {}
+                ComposerOutcome::Hide => {
+                    self.composer_open = false;
+                    self.flash_status("Draft hidden (Alt+i to resume)");
+                }
+                ComposerOutcome::Yanked { text, lines } => {
+                    let sys_ok = clipboard::copy_to_clipboard(&text);
+                    self.pending_osc52 = Some(clipboard::format_osc52(&text));
+                    let chars = text.chars().count();
+                    let suffix = if sys_ok { "" } else { " (OSC 52)" };
+                    self.flash_status(format!("Yanked {chars} chars ({lines} lines){suffix}"));
+                }
+                ComposerOutcome::Send { text, clear_after } => {
+                    if text.is_empty() && self.composer.native_images == 0 {
+                        self.flash_status("Prompt is empty");
+                    } else {
+                        if !text.is_empty() {
+                            self.inject_composer_prompt_to_pty(&text);
+                        }
+                        self.composer_open = false;
+                        self.focus = Focus::Agent;
+                        if clear_after {
+                            self.composer.clear_after_send();
+                            self.flash_status("Sent to agy (draft cleared)");
+                        } else {
+                            self.composer.reset_native_images();
+                            self.flash_status("Sent to agy (draft kept)");
+                        }
                     }
                 }
             }
@@ -890,7 +1041,20 @@ impl App {
                     self.flash_status("No active session");
                 }
             }
+            Action::ToggleComposer => {
+                if self.pty_session.is_none() {
+                    self.flash_status("Open a conversation first");
+                } else if self.composer_open {
+                    self.composer_open = false;
+                } else {
+                    self.copy_mode = None;
+                    self.composer.on_open();
+                    self.composer_open = true;
+                    self.focus = Focus::Agent;
+                }
+            }
             Action::ToggleCopyMode => {
+                self.composer_open = false;
                 if self.copy_mode.is_some() {
                     self.copy_mode = None;
                     self.flash_status("Exited Copy Mode");
@@ -1109,6 +1273,10 @@ impl App {
                 cm.handle_paste(&text);
                 return;
             }
+            if self.composer_open {
+                self.composer.insert_text(&text);
+                return;
+            }
             let _ = self.inject_text_to_pty(&text);
         }
     }
@@ -1209,6 +1377,21 @@ impl App {
             }
             return;
         }
+        if self.composer_open {
+            let c = self.layout.composer_area;
+            if mouse.column >= c.x
+                && mouse.column < c.x + c.width
+                && mouse.row >= c.y
+                && mouse.row < c.y + c.height
+            {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => self.composer.scroll_view(-2),
+                    MouseEventKind::ScrollDown => self.composer.scroll_view(2),
+                    _ => {}
+                }
+                return;
+            }
+        }
         let Some(ref mut session) = self.pty_session else {
             return;
         };
@@ -1295,6 +1478,10 @@ impl App {
                             let prompt_text = clipboard::format_paths_for_prompt(&paths);
                             if prompt_text.is_empty() {
                                 self.flash_status("No files selected");
+                            } else if self.composer_open {
+                                self.composer.insert_text(&prompt_text);
+                                self.focus = Focus::Agent;
+                                self.flash_status(format!("Inserted {count} file(s) into draft"));
                             } else if self.inject_raw_text_to_pty(&prompt_text) {
                                 self.flash_status(format!("Inserted {count} file(s)"));
                             } else {
@@ -1395,6 +1582,7 @@ impl App {
         } else if self.tracking_new_session && self.active_conv_id.is_none() {
             if let Some(started_ms) = self.pty_session.as_ref().map(PtySession::started_ms) {
                 if let Some(new_id) = find_newest_active_cli_conversation(&self.paths, started_ms) {
+                    self.migrate_new_draft_to(&new_id);
                     self.active_conv_id = Some(new_id);
                     self.tracking_new_session = false;
                     self.store.invalidate();
@@ -1412,6 +1600,7 @@ impl App {
             if let Some(snap) = live_snap {
                 let sl_cid = snap.conversation_id.trim();
                 if is_valid_id(sl_cid) && self.active_conv_id.as_deref() != Some(sl_cid) {
+                    self.migrate_new_draft_to(sl_cid);
                     self.active_conv_id = Some(sl_cid.to_string());
                     self.tracking_new_session = false;
                     self.store.invalidate();
@@ -2061,5 +2250,85 @@ mod tests {
             captured,
             vec![b"\x1b]9;Test Toast\x07".to_vec(), b"\x07".to_vec()]
         );
+    }
+
+    #[test]
+    fn composer_toggle_draft_persistence_send_keep_and_send_clear() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_home(tmp.path().to_path_buf());
+        let mut app = App::new(paths, false);
+
+        // Khi chưa mở PTY mà nhấn Alt+i -> nhắc mở conversation trước
+        app.handle_action(Action::ToggleComposer);
+        assert!(!app.composer_open);
+
+        let session =
+            PtySession::spawn_command(Path::new("/bin/cat"), &[], Path::new("/tmp"), 24, 80)
+                .unwrap();
+        app.pty_session = Some(session);
+        app.focus = Focus::Agent;
+
+        // Mở Composer bằng Alt+i
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(app.composer_open);
+
+        // Gõ tiếng Việt nhiều dòng và giả lập chèn file qua Alt+e (PickedFiles)
+        for ch in "Kiểm tra ảnh:".chars() {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = app
+            .bg_tx
+            .send(BgResult::PickedFiles(PortalOutcome::Selected(vec![
+                PathBuf::from("/tmp/shot.png"),
+            ])));
+        app.tick();
+        assert_eq!(app.composer.text(), "Kiểm tra ảnh:\n/tmp/shot.png ");
+
+        // Esc x1 -> Normal, Esc x2 -> ẩn nhưng giữ nháp
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer_open);
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.composer_open);
+        assert!(!app.composer.is_empty());
+
+        // Render khung Agent khi Composer đang ẩn phải thấy badge Draft
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(buffer_to_string(terminal.backend().buffer()).contains("Draft (2L)"));
+
+        // Mở lại -> Ctrl+s gửi đi và GIỮ nguyên nháp
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(app.composer_open);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.composer_open);
+        assert_eq!(app.composer.text(), "Kiểm tra ảnh:\n/tmp/shot.png ");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_sent = false;
+        while Instant::now() < deadline {
+            if let Some(ref sess) = app.pty_session {
+                let scr = sess.screen_text();
+                if scr.contains("/tmp/shot.png") {
+                    saw_sent = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_sent);
+
+        // Mở lại -> Alt+Enter gửi đi và XÓA sạch nháp (vẫn cứu lại được bằng u)
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(app.composer_open);
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(!app.composer_open);
+        assert!(app.composer.is_empty());
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "Kiểm tra ảnh:\n/tmp/shot.png ");
     }
 }

@@ -98,10 +98,13 @@ install -Dm755 target/release/agy-tui ~/.local/bin/agy-tui
 ## Cách dùng & Phím tắt
 
 ```sh
-agy-tui              # Mở giao diện TUI 2 khung
-agy-tui --help       # Xem trợ giúp và phím tắt cơ bản
-agy-tui --version    # Xem phiên bản
-agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên terminal
+agy-tui                        # Mở giao diện TUI 2 khung
+agy-tui --help                 # Xem trợ giúp và phím tắt cơ bản
+agy-tui --version              # Xem phiên bản
+agy-tui --check-data           # Kiểm tra dữ liệu SQLite, context & quota trên terminal
+agy-tui --update               # Tự cập nhật lên bản GitHub Release mới nhất (--force để cài lại)
+agy-tui --install-version v0.1.1 # Cài đặt hoặc hạ cấp về đúng tag chỉ định
+agy-tui --uninstall            # Gỡ cài đặt binary (-y/--yes để bỏ qua hỏi xác nhận)
 ```
 
 ### Phím tắt `Alt` toàn cục (Dùng được từ cả 2 khung)
@@ -111,6 +114,7 @@ agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên term
 | `Alt+h` / `Alt+←` | Chuyển focus sang Sidebar trái |
 | `Alt+l` / `Alt+→` | Chuyển focus sang khung Agent phải |
 | `Alt+x` | Đóng phiên chat đang mở về màn Welcome (bật lại preview Context trên Sidebar) |
+| `Alt+i` | Bật/tắt khung soạn prompt Vim nổi ở đáy khung Agent |
 | `Alt+v` / `Alt+[` | Bật/tắt Vim Copy Mode tích hợp |
 | `Alt+e` | Mở portal chọn một hoặc nhiều tệp/ảnh chèn đường dẫn vào `agy` |
 | `Alt+p` | Xem trước ảnh hoặc tệp đang có trong clipboard |
@@ -133,6 +137,17 @@ agy-tui --check-data # Kiểm tra dữ liệu SQLite, context & quota trên term
 | `d` | Xóa cuộc trò chuyện CLI đang chọn |
 | `e` | Xuất cuộc trò chuyện (`[D]` hoặc CLI) ra file Markdown Hỏi/Đáp |
 | `q` | Thoát `agy-tui` |
+
+### Khung soạn prompt Vim nổi (`Alt+i`)
+
+| Phím | Chức năng |
+| --- | --- |
+| `Esc` (1 lần) / `i`/`a`/`I`/`A`/`o`/`O` | Chuyển qua lại giữa `NORMAL` và `INSERT` mode |
+| `Esc` (2 lần) hoặc `Alt+i` | Ẩn khung Composer và giữ nguyên bản nháp |
+| `Ctrl+s` *(mọi mode)* | Đưa prompt (+ đường dẫn tệp/ảnh) sang `agy` và **giữ nguyên** nháp |
+| `Alt+Enter` *(mọi mode)* | Đưa prompt sang `agy` và **xóa sạch** nháp (lỡ tay vẫn `Alt+i` → `u` cứu được) |
+| `ggdG` / `ggVG` + `d`, `dd`, `dw`, `yy`, `p`/`P`, `u`/`Ctrl+r` | Đầy đủ thao tác Vim cơ bản, chọn vùng `v`/`V` và Undo/Redo |
+| `Alt+e` / `Alt+p` | Chèn đường dẫn tệp/ảnh thẳng vào vị trí con trỏ nháp (`c` gửi `Ctrl+V` gốc kèm badge `[+N img]`) |
 
 ### Vim Copy Mode (`Alt+v` / `Alt+[`)
 

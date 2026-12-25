@@ -41,6 +41,7 @@ pub enum Action {
     FocusSidebar,
     FocusAgent,
     CloseSession,
+    ToggleComposer,
     ToggleCopyMode,
     PickFiles,
     PreviewClipboard,
@@ -99,7 +100,7 @@ pub fn map_text_input_key(event: KeyEvent) -> Option<InputEdit> {
 /// Ánh xạ sự kiện bàn phím chuẩn, đảm bảo:
 /// - Chặn `KeyEventKind::Release` để không lặp chữ với `fcitx5-lotus` trên Kitty.
 /// - Dùng toàn bộ tổ hợp `Alt` cho điều hướng và tiện ích toàn cục (`Alt+h/l`, `Alt+←/→`,
-///   `Alt+x`, `Alt+v/[`, `Alt+e`, `Alt+p`, `Alt+s`, `Alt+r`, `Alt+-/=`) để không đụng `Ctrl` trong `agy`.
+///   `Alt+x`, `Alt+i`, `Alt+v/[`, `Alt+e`, `Alt+p`, `Alt+s`, `Alt+r`, `Alt+-/=`) để không đụng `Ctrl` trong `agy`.
 pub fn map_key_event(
     event: KeyEvent,
     focus: Focus,
@@ -123,6 +124,7 @@ pub fn map_key_event(
                 return KeyOutcome::Action(Action::FocusAgent)
             }
             KeyCode::Char('x' | 'X') => return KeyOutcome::Action(Action::CloseSession),
+            KeyCode::Char('i' | 'I') => return KeyOutcome::Action(Action::ToggleComposer),
             KeyCode::Char('v' | 'V' | '[') => return KeyOutcome::Action(Action::ToggleCopyMode),
             KeyCode::Char('e' | 'E') => return KeyOutcome::Action(Action::PickFiles),
             KeyCode::Char('p' | 'P') => return KeyOutcome::Action(Action::PreviewClipboard),
@@ -306,6 +308,7 @@ mod tests {
     fn global_alt_shortcuts_work_from_both_panes() {
         for (ch, expected) in [
             ('x', Action::CloseSession),
+            ('i', Action::ToggleComposer),
             ('e', Action::PickFiles),
             ('p', Action::PreviewClipboard),
             ('s', Action::ToggleScope),
