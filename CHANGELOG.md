@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-25
+
+### Added
+- **Self-Management CLI Flags:** Added `--update [--force]`, `--install-version <VER>`, and `--uninstall [-y/--yes]` directly in `agy-tui` with SemVer comparison (`already up to date`), SHA-256 verification, friendly HTTP 404 handling for nonexistent tags, and dev-build target protection (targeting `~/.local/bin/agy-tui` when run from Cargo `target/`).
+- **Floating Vim Prompt Composer (`Alt+i`):** Added a bottom floating Vim-style prompt composer above `agy` with `INSERT` / `NORMAL` / `VISUAL` modes, `Ctrl+s` (Send & Keep draft), `Alt+Enter` (Send & Clear draft, undoable via `u`), double-`Esc` hide preserving per-conversation drafts, `ggdG` / `ggVG` + `d`, `dd`/`dw`/`yy`/`p`/`P`, and direct `Alt+e` / `Alt+p` path insertion (plus `[+N img]` badge on native `Ctrl+V`).
+- **Live `statusLine` Quota Sync & Expiry Auto-Refresh:** Parsed live `quota` and `plan_tier` fields emitted by `agy v1.6.x` `statusLine` JSON so **Model Quotas** updates immediately after each turn with zero extra `agy usage` spawns, and automatically triggers a refresh (45s cooldown) shortly after any used window passes its reset time (`<1m`).
+
+### Changed
+- **Model-Agnostic Orchestrator Context Engine:** Replaced hardcoded `hydrogen`/`flash` executor checks with family-based grouping and planner metadata hints so `gemini-helium-high` (`Hel`) and future Google model codenames are automatically detected as Orchestrator Planner/Executor pairs without code updates.
+- **3-Minute Background Quota Refresh:** Reduced `QUOTA_REFRESH_INTERVAL_MS` from `15` minutes to `3` minutes for idle/Welcome sessions and long-running tasks while keeping manual `Alt+r` refresh.
+
+### Fixed
+- **Active Agent Indicator on `agy v1.6.4+`:** Recognized both `agent_state == "running"` and `agent_state == "working"` for the Sidebar `●` active indicator dot.
+- **False Compaction Counts on Resumed Chats:** Tightened implicit compaction fallback from `>12%` (`>5k`) to `>45%` (`>50k`) drops so server-side prompt trimming when resuming older conversations no longer inflates `Cmp`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
